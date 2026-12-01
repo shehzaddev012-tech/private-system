@@ -1,0 +1,25 @@
+[package]
+name = "harbor-proto"
+description = "Harbor wire contract: feature bits, device policy, session tickets, control-plane API and WebSocket message types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+openapi = ["dep:utoipa"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+time = { workspace = true }
+bitflags = { workspace = true }
+data-encoding = { workspace = true }
+thiserror = { workspace = true }
+utoipa = { workspace = true, optional = true }
+
+[dev-dependencies]
+ciborium = { workspace = true }

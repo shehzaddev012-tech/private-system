@@ -1,0 +1,24 @@
+{
+	# UDP 443 belongs to harbor-relay (QUIC); keep Caddy off HTTP/3.
+	servers {
+		protocols h1 h2
+	}
+}
+
+{$HARBOR_DOMAIN} {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+	reverse_proxy control:8080
+}
+
+{$HARBOR_RELAY_DOMAIN} {
+	# TCP/WebSocket tunnel fallback for networks that block UDP (relay WS listener, Phase 6).
+	reverse_proxy /t relay:7000
+	respond 404
+}

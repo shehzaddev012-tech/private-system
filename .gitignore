@@ -1,0 +1,23 @@
+# Rust
+/target/
+**/target/
+# Secrets and local config — never committed
+.env
+deploy/env/.env
+deploy/secrets/
+*.pem
+*.key
+# Embedded test database binaries/data
+.harbor-test-pg/
+# Node (Phase 2+)
+node_modules/
+dist/
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store
+# Python helpers used by CI
+__pycache__/
+/dist/

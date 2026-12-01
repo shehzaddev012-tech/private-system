@@ -1,0 +1,78 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/control-server", "apps/relay-server", "apps/remote", "apps/hub"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "LicenseRef-Harbor-Internal"
+publish = false
+
+[workspace.dependencies]
+# internal
+harbor-proto = { path = "crates/harbor-proto" }
+harbor-crypto = { path = "crates/harbor-crypto" }
+harbor-testkit = { path = "crates/harbor-testkit" }
+harbor-link = { path = "crates/harbor-link" }
+
+# async / web
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "io-util"] }
+axum = { version = "0.8", features = ["ws", "macros", "json"] }
+tower = { version = "0.5", features = ["util", "timeout", "limit"] }
+tower-http = { version = "0.6", features = ["trace", "cors", "limit", "request-id", "set-header", "timeout"] }
+http = "1"
+futures = "0.3"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+
+# data
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "time", "json", "migrate", "macros", "ipnetwork"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+time = { version = "0.3.47", features = ["serde", "serde-well-known", "formatting", "parsing"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ciborium = "0.2"
+bitflags = "2"
+ipnetwork = "0.20"
+
+# crypto
+ed25519-dalek = { version = "3", features = ["zeroize"] }
+x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
+snow = { version = "0.10.3", default-features = false, features = ["std", "default-resolver", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+sha2 = "0.10"
+argon2 = { version = "0.5", features = ["std"] }
+chacha20poly1305 = "0.10"
+totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
+rand = "0.8"
+subtle = "2"
+zeroize = { version = "1", features = ["derive"] }
+data-encoding = "2"
+
+# errors / logging / cli
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+# api docs
+utoipa = { version = "5", features = ["axum_extras", "uuid", "time"] }
+
+# windows (crypto key sealing on endpoints)
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+
+# testing
+proptest = "1"
+tempfile = "3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+postgresql_embedded = "0.18"
+postgresql_archive = "0.18"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 1

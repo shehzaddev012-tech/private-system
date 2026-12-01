@@ -1,0 +1,28 @@
+[package]
+name = "harbor-relay"
+description = "Harbor relay: reflexive-address service and encrypted byte relay for sessions that cannot connect directly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "harbor_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "harbor-relay"
+path = "src/main.rs"
+
+[dependencies]
+harbor-proto = { workspace = true }
+harbor-crypto = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }

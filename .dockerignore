@@ -1,0 +1,13 @@
+# Keep secrets, build output and history out of the image build context.
+.git
+.github
+target
+**/target
+.env
+**/.env
+deploy/secrets
+**/*.pem
+**/*.key
+.harbor-test-pg
+node_modules
+docs

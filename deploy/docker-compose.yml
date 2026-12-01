@@ -1,0 +1,115 @@
+# Harbor control plane and relay.
+#
+#   cp env/.env.example env/.env          # then fill it in
+#   docker compose --env-file env/.env build
+#   docker compose --env-file env/.env run --rm --no-deps control gen-keys
+#   # put the printed `relay` key into HARBOR_RELAY_TOKEN_PUBKEYS in env/.env
+#   docker compose --env-file env/.env up -d
+#
+# Each service receives only the variables it needs: the relay never sees a database
+# password, and only `migrate` holds the schema owner's.
+name: harbor
+
+x-control-image: &control-image
+  image: harbor-control:${HARBOR_VERSION:-local}
+  build:
+    context: ..
+    dockerfile: deploy/control.Dockerfile
+
+services:
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "443:443/tcp"
+      - "80:80/tcp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    environment:
+      HARBOR_DOMAIN: ${HARBOR_DOMAIN:?set HARBOR_DOMAIN in env/.env}
+      HARBOR_RELAY_DOMAIN: ${HARBOR_RELAY_DOMAIN:?set HARBOR_RELAY_DOMAIN in env/.env}
+    depends_on: [control, relay]
+    networks: [edge]
+
+  # One-shot: applies migrations as the schema owner and grants the application role.
+  migrate:
+    <<: *control-image
+    command: ["migrate"]
+    restart: "no"
+    environment:
+      HARBOR_MIGRATION_DATABASE_URL: postgres://harbor_owner:${HARBOR_DB_OWNER_PASSWORD:?}@postgres:5432/harbor
+      HARBOR_LOG: ${HARBOR_LOG:-info}
+    depends_on:
+      postgres: { condition: service_healthy }
+    networks: [data]
+
+  control:
+    <<: *control-image
+    restart: unless-stopped
+    environment:
+      HARBOR_BIND: 0.0.0.0:8080
+      # The restricted role. The server refuses to start with anything stronger.
+      HARBOR_DATABASE_URL: postgres://harbor_app:${HARBOR_DB_APP_PASSWORD:?}@postgres:5432/harbor
+      HARBOR_KEYS_DIR: /run/harbor/keys
+      HARBOR_PUBLIC_URL: ${HARBOR_PUBLIC_URL:?set HARBOR_PUBLIC_URL in env/.env}
+      HARBOR_REQUIRE_TOTP_FOR_DEVELOPERS: ${HARBOR_REQUIRE_TOTP_FOR_DEVELOPERS:-true}
+      HARBOR_LOG: ${HARBOR_LOG:-info}
+      # Caddy is the only way in (port 8080 is not published) and it overwrites X-Forwarded-For.
+      HARBOR_TRUST_PROXY: "true"
+    volumes:
+      - control_keys:/run/harbor/keys
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+    expose: ["8080"]
+    networks: [edge, data]
+
+  relay:
+    image: harbor-relay:${HARBOR_VERSION:-local}
+    build:
+      context: ..
+      dockerfile: deploy/relay.Dockerfile
+    restart: unless-stopped
+    environment:
+      HARBOR_RELAY_STUN_BIND: 0.0.0.0:3478
+      HARBOR_RELAY_NAME: ${HARBOR_RELAY_NAME:-relay1}
+      # Public half of the control plane's relay-token key, as `kid:hex`. Never a private key.
+      HARBOR_RELAY_TOKEN_PUBKEYS: ${HARBOR_RELAY_TOKEN_PUBKEYS:-}
+      HARBOR_LOG: ${HARBOR_LOG:-info}
+    ports:
+      # The QUIC relay listener (UDP 443) is added with relaying; only STUN exists today.
+      - "3478:3478/udp"
+    networks: [edge]
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in env/.env}
+      POSTGRES_DB: harbor
+      HARBOR_DB_OWNER_PASSWORD: ${HARBOR_DB_OWNER_PASSWORD:?set HARBOR_DB_OWNER_PASSWORD in env/.env}
+      HARBOR_DB_APP_PASSWORD: ${HARBOR_DB_APP_PASSWORD:?set HARBOR_DB_APP_PASSWORD in env/.env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./postgres/init-roles.sh:/docker-entrypoint-initdb.d/10-harbor-roles.sh:ro
+    healthcheck:
+      # TCP, not the socket: the temporary server used during first-time init has no TCP listener.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d harbor"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks: [data]
+
+networks:
+  edge:
+  # No route in or out: only the control plane and the migration job reach the database.
+  data:
+    internal: true
+
+volumes:
+  caddy_data:
+  caddy_config:
+  pg_data:
+  control_keys:

@@ -1,0 +1,283 @@
+//! Host device registry: enrolment tokens, enrolment, listing, policy, revocation.
+
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    Json,
+};
+use harbor_proto::{
+    api::{
+        ApiErrorBody, CreateEnrollmentTokenRequest, DeviceDto, DeviceStatus, EnrollRequest,
+        EnrollResponse, EnrollmentTokenResponse, ListDevicesQuery, Severity, UpdateDeviceRequest,
+        UserRole,
+    },
+    ws::DeviceServerMessage,
+};
+use uuid::Uuid;
+
+use crate::{
+    audit::{self, Entry, SecurityEvent},
+    auth::{extract::ReqCtx, Admin, AuthUser},
+    authz, db,
+    error::{ApiError, ApiResult},
+    state::AppState,
+    store::RateLimit,
+    ws,
+};
+
+/// Create a one-time enrolment token.
+#[utoipa::path(post, path = "/devices/enrollment-tokens", tag = "devices", request_body = CreateEnrollmentTokenRequest, security(("bearer" = [])),
+    responses((status = 201, body = EnrollmentTokenResponse)))]
+pub async fn create_enrollment_token(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    ctx: ReqCtx,
+    Json(req): Json<CreateEnrollmentTokenRequest>,
+) -> ApiResult<(StatusCode, Json<EnrollmentTokenResponse>)> {
+    let ttl = req
+        .ttl_secs
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(state.config.enrollment_token_default_ttl);
+    if ttl.as_secs() < 60 || ttl > state.config.enrollment_token_max_ttl {
+        return Err(ApiError::validation(format!(
+            "ttl_secs must be between 60 and {}",
+            state.config.enrollment_token_max_ttl.as_secs()
+        )));
+    }
+    let mut tx = state.db.begin().await?;
+    if let Some(g) = req.group_id {
+        db::groups::find(&mut *tx, g)
+            .await?
+            .ok_or_else(|| ApiError::validation("group does not exist"))?;
+    }
+    let (id, token, expires_at) = db::enrollment::create(
+        &mut *tx,
+        admin.user.id,
+        req.name_hint.as_deref(),
+        req.group_id,
+        time::Duration::try_from(ttl).map_err(ApiError::internal)?,
+    )
+    .await?;
+    audit::record(&mut *tx, Entry::user(admin.user.id, "enrollment_token.create").target("enrollment_token", id).ip(ctx.ip).request_id(ctx.request_id)
+        .data(serde_json::json!({ "name_hint": req.name_hint, "group_id": req.group_id, "expires_at": expires_at }))).await?;
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(EnrollmentTokenResponse {
+            id,
+            token,
+            expires_at,
+        }),
+    ))
+}
+
+/// Enrol a host. Unauthenticated; gated by the one-time token.
+#[utoipa::path(post, path = "/devices/enroll", tag = "devices", request_body = EnrollRequest,
+    responses((status = 201, body = EnrollResponse), (status = 401, body = ApiErrorBody), (status = 409, body = ApiErrorBody)))]
+pub async fn enroll(
+    State(state): State<AppState>,
+    ctx: ReqCtx,
+    Json(req): Json<EnrollRequest>,
+) -> ApiResult<(StatusCode, Json<EnrollResponse>)> {
+    let rl = RateLimit::new(state.store.as_ref());
+    let ip = ctx
+        .ip
+        .map(|i| i.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    if !rl
+        .allow("enroll_ip", &ip, 5, std::time::Duration::from_secs(60))
+        .await
+    {
+        return Err(ApiError::rate_limited());
+    }
+    if req.agent_version.len() > 64 {
+        return Err(ApiError::validation("agent_version too long"));
+    }
+    let mut tx = state.db.begin().await?;
+    let Some(enrol) = db::enrollment::consume(&mut *tx, req.token.trim()).await? else {
+        audit::security(
+            &state.db,
+            SecurityEvent::new(Severity::Warning, "enroll.bad_token").ip(ctx.ip),
+        )
+        .await?;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "enrollment_token_invalid",
+            "enrolment token is invalid, used or expired",
+        ));
+    };
+    let fingerprint = harbor_crypto::fingerprint(&req.keys);
+    let name = enrol
+        .name_hint
+        .clone()
+        .filter(|n| !n.trim().is_empty())
+        .or_else(|| {
+            req.hw_info
+                .get("hostname")
+                .and_then(|h| h.as_str())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| format!("device-{}", &fingerprint[..9]));
+    let device = db::devices::create(
+        &mut *tx,
+        &name,
+        enrol.group_id,
+        &req.keys,
+        &fingerprint,
+        &req.hw_info,
+        &req.agent_version,
+        Some(enrol.created_by),
+    )
+    .await?;
+    db::enrollment::link_device(&mut *tx, enrol.id, device.id).await?;
+    audit::record(&mut *tx, Entry::device(device.id, "device.enroll").target("device", device.id).ip(ctx.ip).request_id(ctx.request_id)
+        .data(serde_json::json!({ "name": device.name, "fingerprint": fingerprint, "enrollment_token": enrol.id, "token_created_by": enrol.created_by }))).await?;
+    tx.commit().await?;
+    tracing::info!(device = %device.id, %fingerprint, "device enrolled");
+    Ok((
+        StatusCode::CREATED,
+        Json(EnrollResponse {
+            device_id: device.id,
+            fingerprint,
+            control_keys: state.keys.control_keys(),
+            policy: device.policy(),
+            ws_url: state.config.device_ws_url(),
+        }),
+    ))
+}
+
+/// Devices visible to the caller: all for admins and auditors, granted ones for developers.
+#[utoipa::path(get, path = "/devices", tag = "devices", params(ListDevicesQuery), security(("bearer" = [])), responses((status = 200, body = Vec<DeviceDto>)))]
+pub async fn list(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Query(q): Query<ListDevicesQuery>,
+) -> ApiResult<Json<Vec<DeviceDto>>> {
+    let status = q.status.unwrap_or(DeviceStatus::Enrolled);
+    if status == DeviceStatus::Revoked && user.role() == UserRole::Developer {
+        return Err(ApiError::forbidden());
+    }
+    let rows = db::devices::list(&state.db, q.group_id, status).await?;
+    let access = authz::access_map(&state.db, &user.user, &rows).await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let a = access.get(&row.id).copied().unwrap_or(authz::Access::NONE);
+        let visible = match user.role() {
+            UserRole::Admin | UserRole::Auditor => true,
+            UserRole::Developer => a.can_view(),
+        };
+        if !visible {
+            continue;
+        }
+        let online = ws::device::is_online(&state, row.id).await;
+        if q.online.is_some_and(|want| want != online) {
+            continue;
+        }
+        out.push(row.into_dto(online, a.features, a.may_control));
+    }
+    Ok(Json(out))
+}
+
+/// One device.
+#[utoipa::path(get, path = "/devices/{id}", tag = "devices", params(("id" = Uuid, Path)), security(("bearer" = [])),
+    responses((status = 200, body = DeviceDto), (status = 404, body = ApiErrorBody)))]
+pub async fn get(
+    State(state): State<AppState>,
+    user: AuthUser,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<DeviceDto>> {
+    let row = db::devices::find(&state.db, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("device"))?;
+    let a = authz::access_for(&state.db, &user.user, &row).await?;
+    if user.role() == UserRole::Developer && !a.can_view() {
+        return Err(ApiError::not_found("device"));
+    }
+    let online = ws::device::is_online(&state, row.id).await;
+    Ok(Json(row.into_dto(online, a.features, a.may_control)))
+}
+
+/// Rename, regroup or set policy. Policy changes are pushed to a connected host immediately.
+#[utoipa::path(patch, path = "/devices/{id}", tag = "devices", params(("id" = Uuid, Path)), request_body = UpdateDeviceRequest, security(("bearer" = [])),
+    responses((status = 200, body = DeviceDto), (status = 404, body = ApiErrorBody)))]
+pub async fn update(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    ctx: ReqCtx,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateDeviceRequest>,
+) -> ApiResult<Json<DeviceDto>> {
+    if let Some(n) = &req.name {
+        if n.trim().is_empty() || n.len() > 128 {
+            return Err(ApiError::validation("name must be 1-128 characters"));
+        }
+    }
+    if let Some(p) = &req.policy {
+        p.validate().map_err(ApiError::validation)?;
+    }
+    let mut tx = state.db.begin().await?;
+    if let Some(g) = req.group_id {
+        db::groups::find(&mut *tx, g)
+            .await?
+            .ok_or_else(|| ApiError::validation("group does not exist"))?;
+    }
+    let mut row = db::devices::update_meta(
+        &mut *tx,
+        id,
+        req.name.as_deref(),
+        req.group_id,
+        req.clear_group,
+    )
+    .await?
+    .ok_or_else(|| ApiError::not_found("device"))?;
+    if let Some(p) = &req.policy {
+        row = db::devices::update_policy(&mut *tx, id, p)
+            .await?
+            .ok_or_else(|| ApiError::not_found("device"))?;
+    }
+    audit::record(&mut *tx, Entry::user(admin.user.id, "device.update").target("device", id).ip(ctx.ip).request_id(ctx.request_id)
+        .data(serde_json::json!({ "name": req.name, "group_id": req.group_id, "clear_group": req.clear_group, "policy": req.policy }))).await?;
+    tx.commit().await?;
+    if req.policy.is_some() {
+        state.devices.send(
+            id,
+            DeviceServerMessage::PolicyUpdate {
+                policy: row.policy(),
+            },
+        );
+    }
+    let online = ws::device::is_online(&state, row.id).await;
+    let a = authz::access_for(&state.db, &admin.user, &row).await?;
+    Ok(Json(row.into_dto(online, a.features, a.may_control)))
+}
+
+/// Revoke a device. A connected host is told to wipe its credentials and disconnect.
+#[utoipa::path(delete, path = "/devices/{id}", tag = "devices", params(("id" = Uuid, Path)), security(("bearer" = [])),
+    responses((status = 204), (status = 404, body = ApiErrorBody)))]
+pub async fn revoke(
+    State(state): State<AppState>,
+    Admin(admin): Admin,
+    ctx: ReqCtx,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    let mut tx = state.db.begin().await?;
+    if !db::devices::revoke(&mut *tx, id, admin.user.id).await? {
+        return Err(ApiError::not_found("device"));
+    }
+    audit::record(
+        &mut *tx,
+        Entry::user(admin.user.id, "device.revoke")
+            .target("device", id)
+            .ip(ctx.ip)
+            .request_id(ctx.request_id),
+    )
+    .await?;
+    tx.commit().await?;
+    state.devices.send(
+        id,
+        DeviceServerMessage::Revoked {
+            reason: "revoked by administrator".into(),
+        },
+    );
+    Ok(StatusCode::NO_CONTENT)
+}

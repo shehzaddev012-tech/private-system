@@ -1,0 +1,115 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  format:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  audit:
+    name: cargo-deny (advisories, licences, bans, sources)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+
+  placeholders:
+    name: no todo!/unimplemented! in shipped code
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          if grep -rnE '\b(todo|unimplemented)!\(' --include='*.rs' crates apps | grep -v '/tests/' ; then
+            echo "placeholder macros found in production code"; exit 1; fi
+
+  linux:
+    name: Linux (clippy, build, unit + integration tests)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: harbor
+          # Throwaway database that exists only for this job.
+          POSTGRES_PASSWORD: ci-only
+          POSTGRES_DB: harbor_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U harbor" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      HARBOR_TEST_DATABASE_URL: postgres://harbor:ci-only@localhost:5432/harbor_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo build --workspace --all-targets --all-features --locked
+      - run: cargo build --release --locked -p harbor-control -p harbor-relay
+      - run: bash scripts/ci/test.sh
+
+  windows:
+    name: Windows MSVC (clippy, build, unit + integration tests)
+    runs-on: windows-2022
+    env:
+      # No service containers on Windows: tests boot an embedded PostgreSQL, whose
+      # download goes through the rate-limited GitHub API.
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Confirm the MSVC toolchain
+        shell: bash
+        run: |
+          rustc -vV | grep -x 'host: x86_64-pc-windows-msvc'
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo build --workspace --all-targets --all-features --locked
+      - run: cargo build --release --locked -p harbor-control -p harbor-relay
+      - run: bash scripts/ci/test.sh
+        shell: bash
+
+  containers:
+    name: Docker images + Compose end to end
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/ci/compose-smoke.sh
+
+  all-checks:
+    name: all checks passed
+    if: always()
+    needs: [format, audit, placeholders, linux, windows, containers]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          if [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" = "true" ]; then
+            echo "a required job did not succeed"; exit 1; fi

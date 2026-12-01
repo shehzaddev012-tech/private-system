@@ -1,0 +1,27 @@
+[package]
+name = "harbor-hub"
+description = "Harbor hub: gives hosts their ID and joins viewers to them. Sees only ciphertext."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "harbor-hub"
+path = "src/main.rs"
+
+[dependencies]
+harbor-crypto = { workspace = true }
+harbor-proto = { workspace = true }
+harbor-link = { workspace = true }
+anyhow = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
