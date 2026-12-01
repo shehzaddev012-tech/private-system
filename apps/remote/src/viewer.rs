@@ -89,9 +89,9 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
         }
     })?;
     report("status", "Waiting for the other person to click Allow...");
-    let answer = receiver
-        .receive(1)
-        .context("the other computer closed the connection")?;
+    let answer = receiver.receive(1).context(
+        "could not connect: the password is wrong, or the other person closed the connection",
+    )?;
     ensure!(answer == b"Y", "the other person declined the connection");
     report("connected", "");
 
