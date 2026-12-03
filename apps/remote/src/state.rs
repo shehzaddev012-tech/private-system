@@ -30,6 +30,10 @@ pub struct View {
     /// Shown under the status line, for example after the password was rotated.
     pub notice: String,
     pub in_session: bool,
+    /// Accept connections without asking the person at this computer.
+    pub unattended: bool,
+    /// Start in the tray when Windows starts.
+    pub autostart: bool,
     /// Progress or failure of the viewer started from this window.
     pub viewer: String,
     pub viewer_failed: bool,
@@ -43,7 +47,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(password: String, hub: String) -> Self {
+    pub fn new(password: String, hub: String, unattended: bool, autostart: bool) -> Self {
         Self {
             inner: Mutex::new(View {
                 link: Link::Connecting,
@@ -52,6 +56,8 @@ impl Shared {
                 hub,
                 notice: String::new(),
                 in_session: false,
+                unattended,
+                autostart,
                 viewer: String::new(),
                 viewer_failed: false,
                 viewer_running: false,

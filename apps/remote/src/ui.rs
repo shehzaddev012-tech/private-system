@@ -25,7 +25,7 @@ use windows_sys::Win32::{
     },
     UI::{
         HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow},
-        Input::KeyboardAndMouse::EnableWindow,
+        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
         Shell::{
             Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
         },
@@ -47,6 +47,19 @@ const ID_REMOTE_PW: usize = 111;
 const ID_CONNECT: usize = 112;
 const ID_HUB: usize = 120;
 const ID_SAVE_HUB: usize = 121;
+const ID_AUTOSTART: usize = 130;
+const ID_CAMERA: usize = 140;
+const ID_SHOW_PW: usize = 141;
+const EM_SETPASSWORDCHAR: u32 = 0xCC;
+/// Segoe MDL2 Assets glyphs: an eye, and a crossed-out eye.
+const EYE: &str = "\u{E890}";
+const EYE_OFF: &str = "\u{ED1A}";
+/// The dot Windows shows in password boxes.
+const PASSWORD_DOT: usize = 0x25CF;
+const ID_UNATTENDED: usize = 131;
+const BM_GETCHECK: u32 = 0xF0;
+const BM_SETCHECK: u32 = 0xF1;
+const BS_AUTOCHECKBOX: u32 = 3;
 const MENU_OPEN: usize = 201;
 const MENU_EXIT: usize = 202;
 const WM_TRAY: u32 = WM_APP + 20;
@@ -75,8 +88,12 @@ struct Ui {
     viewer_status: isize,
     remote_id: isize,
     remote_pw: isize,
+    show_pw: isize,
     connect: isize,
     hub: isize,
+    autostart: isize,
+    unattended: isize,
+    camera: isize,
     labels: Vec<isize>,
 }
 
@@ -103,11 +120,11 @@ fn get_text(control: isize) -> String {
 pub fn run() -> i32 {
     // SAFETY: plain Win32 calls with NUL-terminated strings that outlive them.
     unsafe {
-        let name = wide("Local\\HarborRemoteDesktopMain");
+        let name = wide("Local\\HelmRemoteDesktopMain");
         CreateMutexW(ptr::null(), 0, name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Already running: bring that window to the front instead.
-            let class = wide("HarborMain");
+            let class = wide("HelmMain");
             let other = FindWindowW(class.as_ptr(), ptr::null());
             if !other.is_null() {
                 ShowWindow(other, SW_SHOW);
@@ -120,16 +137,21 @@ pub fn run() -> i32 {
     let password = match store::password() {
         Ok(password) => password,
         Err(error) => {
-            message(&format!("Harbor cannot store its settings: {error:#}"));
+            message(&format!("Vatt cannot store its settings: {error:#}"));
             return 1;
         }
     };
-    let shared = Arc::new(Shared::new(password, store::hub()));
+    let shared = Arc::new(Shared::new(
+        password,
+        store::hub(),
+        store::unattended(),
+        store::autostart(),
+    ));
 
     // SAFETY: standard window creation on this thread; every string outlives its call.
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
-        let class = wide("HarborMain");
+        let class = wide("HelmMain");
         let mut definition: WNDCLASSW = std::mem::zeroed();
         definition.lpfnWndProc = Some(window_proc);
         definition.hInstance = instance;
@@ -140,7 +162,7 @@ pub fn run() -> i32 {
         RegisterClassW(&definition);
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let title = wide("Harbor Remote Desktop");
+        let title = wide("Vatt Remote Desktop");
         let window = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -156,7 +178,7 @@ pub fn run() -> i32 {
             ptr::null(),
         );
         if window.is_null() {
-            message("Harbor could not open its window.");
+            message("Vatt could not open its window.");
             return 1;
         }
         let dpi = match GetDpiForWindow(window) {
@@ -169,8 +191,8 @@ pub fn run() -> i32 {
         let mut outer = RECT {
             left: 0,
             top: 0,
-            right: s(dpi, 460),
-            bottom: s(dpi, 560),
+            right: s(dpi, 780),
+            bottom: s(dpi, 384),
         };
         AdjustWindowRectExForDpi(&mut outer, style, 0, 0, dpi as u32);
         let width = outer.right - outer.left;
@@ -182,7 +204,10 @@ pub fn run() -> i32 {
         shared.attach(window);
         add_tray(window, instance);
         refresh();
-        ShowWindow(window, SW_SHOW);
+        // Started by Windows at sign-in: stay in the tray.
+        if !std::env::args().any(|a| a == "--tray") {
+            ShowWindow(window, SW_SHOW);
+        }
         host::start(shared);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -198,7 +223,7 @@ pub fn run() -> i32 {
 
 fn message(text: &str) {
     let text = wide(text);
-    let title = wide("Harbor");
+    let title = wide("Vatt");
     // SAFETY: NUL-terminated strings that outlive the call.
     unsafe {
         MessageBoxW(
@@ -288,7 +313,6 @@ unsafe fn build(
 ) -> Ui {
     let normal = font(dpi, 10, false, "Segoe UI");
     let small = font(dpi, 9, false, "Segoe UI");
-    let title = font(dpi, 17, true, "Segoe UI");
     let big = font(dpi, 24, true, "Segoe UI");
     let mono = font(dpi, 15, true, "Consolas");
     let bold = font(dpi, 10, true, "Segoe UI");
@@ -300,33 +324,24 @@ unsafe fn build(
     let tab = WS_TABSTOP_BIT;
     let mut labels = Vec::new();
 
-    m.make(
-        "STATIC",
-        "Harbor Remote Desktop",
-        SS_CENTERIMAGE,
-        0,
-        0,
-        (24, 12, 412, 34),
-        title,
-    );
-
+    // Left: share this computer.
     m.make(
         "BUTTON",
         "Allow remote access to this computer",
         BS_GROUPBOX,
         0,
         0,
-        (16, 54, 428, 222),
+        (12, 8, 378, 326),
         bold,
     );
-    labels.push(m.make("STATIC", "Your ID", 0, 0, 0, (32, 82, 200, 18), small));
+    labels.push(m.make("STATIC", "Your ID", 0, 0, 0, (28, 32, 200, 16), small));
     let id_value = m.make(
         "STATIC",
         "...",
         SS_CENTERIMAGE,
         0,
         0,
-        (32, 100, 250, 44),
+        (28, 48, 240, 44),
         big,
     );
     m.make(
@@ -335,17 +350,26 @@ unsafe fn build(
         tab,
         0,
         ID_COPY_ID,
-        (330, 108, 98, 30),
+        (280, 54, 94, 32),
         normal,
     );
-    labels.push(m.make("STATIC", "Password", 0, 0, 0, (32, 150, 200, 18), small));
+    labels.push(m.make("STATIC", "Password", 0, 0, 0, (28, 100, 150, 16), small));
+    m.make(
+        "BUTTON",
+        "New password",
+        tab,
+        0,
+        ID_NEW_PW,
+        (254, 96, 120, 24),
+        small,
+    );
     let pw_value = m.make(
         "STATIC",
         "...",
         SS_CENTERIMAGE,
         0,
         0,
-        (32, 168, 250, 36),
+        (28, 122, 240, 34),
         mono,
     );
     m.make(
@@ -354,76 +378,100 @@ unsafe fn build(
         tab,
         0,
         ID_COPY_PW,
-        (330, 171, 98, 30),
+        (280, 123, 94, 32),
         normal,
     );
-    m.make(
+    let status = m.make("STATIC", "", 0, 0, 0, (28, 164, 346, 52), small);
+    let autostart = m.make(
         "BUTTON",
-        "New password",
-        tab,
+        "Start Vatt when Windows starts",
+        BS_AUTOCHECKBOX | tab,
         0,
-        ID_NEW_PW,
-        (290, 207, 138, 26),
-        small,
+        ID_AUTOSTART,
+        (28, 224, 346, 22),
+        normal,
     );
-    let status = m.make("STATIC", "", 0, 0, 0, (32, 208, 252, 60), small);
+    let unattended = m.make(
+        "BUTTON",
+        "Allow connections without asking me first",
+        BS_AUTOCHECKBOX | tab,
+        0,
+        ID_UNATTENDED,
+        (28, 248, 346, 22),
+        normal,
+    );
+    labels.push(m.make(
+        "STATIC",
+        "Off by default. When on, anyone with your ID and password can connect without you clicking Yes. The red session bar is always shown.",
+        0,
+        0,
+        0,
+        (28, 274, 346, 50),
+        small,
+    ));
 
+    // Right: control another computer.
     m.make(
         "BUTTON",
         "Control a remote computer",
         BS_GROUPBOX,
         0,
         0,
-        (16, 288, 428, 190),
+        (398, 8, 370, 326),
         bold,
     );
-    labels.push(m.make("STATIC", "Remote ID", 0, 0, 0, (32, 314, 200, 18), small));
+    labels.push(m.make("STATIC", "Remote ID", 0, 0, 0, (414, 32, 200, 16), small));
     let remote_id = m.make(
         "EDIT",
         "",
         ES_AUTOHSCROLL | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_REMOTE_ID,
-        (32, 334, 396, 28),
+        (414, 50, 338, 28),
         normal,
     );
-    labels.push(m.make("STATIC", "Password", 0, 0, 0, (32, 370, 200, 18), small));
+    labels.push(m.make("STATIC", "Password", 0, 0, 0, (414, 92, 200, 16), small));
     let remote_pw = m.make(
         "EDIT",
         "",
         ES_AUTOHSCROLL | ES_PASSWORD | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_REMOTE_PW,
-        (32, 390, 396, 28),
+        (414, 110, 300, 28),
         normal,
     );
+    // Eye button: show or hide what was typed in the password box.
+    let icons = font(dpi, 11, false, "Segoe MDL2 Assets");
+    let show_pw = m.make("BUTTON", EYE, tab, 0, ID_SHOW_PW, (718, 110, 34, 28), icons);
     let connect = m.make(
         "BUTTON",
         "Connect",
         BS_DEFPUSHBUTTON | tab,
         0,
         ID_CONNECT,
-        (32, 430, 130, 34),
+        (414, 152, 140, 36),
         bold,
     );
-    let viewer_status = m.make(
+    let viewer_status = m.make("STATIC", "", 0, 0, 0, (414, 200, 338, 66), small);
+    labels.push(m.make(
         "STATIC",
-        "",
-        SS_CENTERIMAGE,
+        "Ask the other person for the ID and password shown in their Vatt window.",
         0,
         0,
-        (174, 428, 254, 40),
+        0,
+        (414, 280, 338, 40),
         small,
-    );
+    ));
 
-    labels.push(m.make("STATIC", "Server", 0, 0, 0, (16, 494, 100, 18), small));
+    // Footer: the server.
+    labels.push(m.make("STATIC", "Server", 0, 0, 0, (12, 350, 52, 18), small));
     let hub = m.make(
         "EDIT",
         "",
         ES_AUTOHSCROLL | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_HUB,
-        (16, 514, 340, 28),
+        (66, 344, 402, 28),
         normal,
     );
     m.make(
@@ -432,7 +480,17 @@ unsafe fn build(
         tab,
         0,
         ID_SAVE_HUB,
-        (364, 513, 80, 30),
+        (476, 343, 90, 30),
+        normal,
+    );
+
+    let camera = m.make(
+        "BUTTON",
+        "Install Vatt Camera",
+        tab,
+        0,
+        ID_CAMERA,
+        (576, 343, 192, 30),
         normal,
     );
 
@@ -448,8 +506,12 @@ unsafe fn build(
         viewer_status,
         remote_id,
         remote_pw,
+        show_pw,
         connect,
         hub,
+        autostart,
+        unattended,
+        camera,
         labels,
     }
 }
@@ -458,7 +520,8 @@ fn status_text(view: &View) -> String {
     let mut text = match &view.link {
         Link::Connecting => "Connecting to the server...".to_string(),
         Link::Online if view.in_session => "A remote session is active on this computer.".to_string(),
-        Link::Online => "Ready. Others can connect with this ID and password, and you will be asked to allow each connection.".to_string(),
+        Link::Online if view.unattended => "Ready. Connections with this ID and password are allowed without asking.".to_string(),
+        Link::Online => "Ready. Others can connect with this ID and password, and you will be asked to allow each one.".to_string(),
         Link::Offline(reason) => format!("Not connected: {reason}. Retrying..."),
     };
     if !view.notice.is_empty() {
@@ -466,6 +529,16 @@ fn status_text(view: &View) -> String {
         text.push_str(&view.notice);
     }
     text
+}
+
+fn set_check(control: isize, on: bool) {
+    // SAFETY: a live child window.
+    unsafe { SendMessageW(control as HWND, BM_SETCHECK, usize::from(on), 0) };
+}
+
+fn is_checked(control: isize) -> bool {
+    // SAFETY: a live child window.
+    unsafe { SendMessageW(control as HWND, BM_GETCHECK, 0, 0) == 1 }
 }
 
 fn refresh() {
@@ -478,6 +551,22 @@ fn refresh() {
     set_text(ui.pw_value, &password::display(&view.password));
     set_text(ui.status, &status_text(&view));
     set_text(ui.viewer_status, &view.viewer);
+    set_check(ui.autostart, view.autostart);
+    let (camera_text, camera_enabled) = if !crate::camera::available() {
+        ("Camera not included", false)
+    } else if !crate::camera::supported() {
+        ("Camera needs Windows 11", false)
+    } else if crate::camera::installed() && crate::camera::up_to_date() {
+        ("Vatt Camera installed", false)
+    } else if crate::camera::installed() {
+        ("Update Vatt Camera", true)
+    } else {
+        ("Install Vatt Camera", true)
+    };
+    set_text(ui.camera, camera_text);
+    // SAFETY: a live child window.
+    unsafe { EnableWindow(ui.camera as HWND, i32::from(camera_enabled)) };
+    set_check(ui.unattended, view.unattended);
     // SAFETY: valid child windows of the main window.
     unsafe {
         EnableWindow(ui.connect as HWND, i32::from(!view.viewer_running));
@@ -587,6 +676,15 @@ unsafe fn on_command(window: HWND, id: usize) {
     let Some(ui) = UI.get() else { return };
     let view = ui.shared.snapshot();
     match id {
+        ID_SHOW_PW => {
+            // Typed characters are visible while the password character is 0.
+            let hidden = SendMessageW(ui.remote_pw as HWND, 0x00D2, 0, 0) != 0; // EM_GETPASSWORDCHAR
+            let dot = if hidden { 0 } else { PASSWORD_DOT };
+            SendMessageW(ui.remote_pw as HWND, EM_SETPASSWORDCHAR, dot, 0);
+            set_text(ui.show_pw, if hidden { EYE_OFF } else { EYE });
+            InvalidateRect(ui.remote_pw as HWND, ptr::null(), 1);
+            SetFocus(ui.remote_pw as HWND);
+        }
         ID_COPY_ID => {
             if let Some(id) = view.id {
                 copy_text(window, &id.to_string());
@@ -596,12 +694,64 @@ unsafe fn on_command(window: HWND, id: usize) {
         ID_NEW_PW => match store::new_password() {
             Ok(fresh) => ui.shared.update(|v| {
                 v.password = fresh;
-                v.notice = "A new password was created. The old one no longer works.".into();
+                v.notice = "New password created. The old one no longer works.".into();
             }),
             Err(error) => ui
                 .shared
                 .update(|v| v.notice = format!("Could not change the password: {error:#}")),
         },
+        ID_CAMERA => {
+            let shared = ui.shared.clone();
+            shared.update(|v| {
+                v.notice = "Installing the camera (Windows will ask for permission)...".into()
+            });
+            std::thread::spawn(move || {
+                let outcome = crate::camera::run_elevated("install-camera");
+                shared.update(|v| {
+                    v.notice = match outcome {
+                        Ok(()) => "Camera installed. Restart Vatt; a connected viewer's camera then appears as \"Vatt Camera\" in meeting apps here.".into(),
+                        Err(error) => format!("The camera was not installed: {error:#}"),
+                    }
+                });
+            });
+        }
+        ID_AUTOSTART => {
+            let want = is_checked(ui.autostart);
+            match store::set_autostart(want) {
+                Ok(()) => ui.shared.update(|v| v.autostart = want),
+                Err(error) => ui.shared.update(|v| {
+                    v.autostart = !want;
+                    v.notice = format!("{error:#}");
+                }),
+            }
+        }
+        ID_UNATTENDED => {
+            let want = is_checked(ui.unattended);
+            if want {
+                let text = wide(
+                    "Anyone who has your ID and password will be able to see and control this computer without you clicking Yes.\n\n\
+                     A red bar with a Disconnect button is always shown while someone is connected.\n\nTurn this on?",
+                );
+                let title = wide("Vatt: allow connections without asking");
+                let answer = MessageBoxW(
+                    window,
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                );
+                if answer != IDYES {
+                    ui.shared.update(|v| v.unattended = false);
+                    return;
+                }
+            }
+            match store::set_unattended(want) {
+                Ok(()) => ui.shared.update(|v| v.unattended = want),
+                Err(error) => ui.shared.update(|v| {
+                    v.unattended = !want;
+                    v.notice = format!("{error:#}");
+                }),
+            }
+        }
         ID_SAVE_HUB => {
             let address = get_text(ui.hub).trim().to_string();
             match store::save_hub(&address) {
@@ -652,7 +802,7 @@ unsafe fn add_tray(window: HWND, instance: *mut std::ffi::c_void) {
     for (slot, unit) in data
         .szTip
         .iter_mut()
-        .zip(wide("Harbor Remote Desktop").iter())
+        .zip(wide("Vatt Remote Desktop").iter())
     {
         *slot = *unit;
     }
@@ -673,7 +823,7 @@ unsafe fn remove_tray(window: HWND) {
 /// `window` must be valid.
 unsafe fn tray_menu(window: HWND) {
     let menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, MENU_OPEN, wide("Open Harbor").as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_OPEN, wide("Open Vatt").as_ptr());
     AppendMenuW(
         menu,
         MF_STRING,

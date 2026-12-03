@@ -5,3 +5,4 @@ pub mod client;
 pub mod input;
 pub mod password;
 pub mod proto;
+pub mod session;

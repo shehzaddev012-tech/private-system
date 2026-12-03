@@ -21,3 +21,6 @@ Thumbs.db
 # Python helpers used by CI
 __pycache__/
 /dist/
+
+# The websites live in their own repositories (Reborn-site, Vattsite)
+/websites/

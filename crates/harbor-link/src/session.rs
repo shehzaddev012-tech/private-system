@@ -1,0 +1,297 @@
+//! Messages exchanged during a session, on top of [`crate::channel`].
+//!
+//! Every message starts with a kind byte. Integers are big-endian. Decoding is strict:
+//! anything malformed is an error, and the caller ends the session.
+
+use anyhow::{bail, ensure, Result};
+
+use crate::{channel::Lane, input::Input};
+
+/// Host to viewer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostMessage {
+    /// The person at the host allowed (`true`) or declined the connection.
+    Answer(bool),
+    /// A screen update (see the screen codec in the app).
+    Frame(Vec<u8>),
+    /// Pointer position on the shared picture, 0..=65535 on each axis.
+    Cursor { x: u16, y: u16, visible: bool },
+    /// Pointer image, 32-bit BGRA with alpha, top row first.
+    CursorShape {
+        /// Shapes are cached by id on the viewer.
+        id: u32,
+        width: u16,
+        height: u16,
+        hot_x: u16,
+        hot_y: u16,
+        bgra: Vec<u8>,
+    },
+    /// Pointer image already sent before.
+    CursorCached(u32),
+    /// Encoded sound from the host's speakers.
+    Audio(Vec<u8>),
+    /// Something the viewer should show, e.g. why the microphone cannot be used.
+    Notice(String),
+    /// Link quality as the host sees it, for the viewer's status line.
+    Stats {
+        /// Estimated bandwidth towards the viewer, kbit/s.
+        kbps: u32,
+        /// Round-trip time, ms.
+        rtt_ms: u16,
+        /// Screen quality step, 0 = best.
+        level: u8,
+    },
+}
+
+/// Viewer to host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewerMessage {
+    /// Mouse, keyboard and pacing.
+    Input(Input),
+    /// Encoded microphone sound, to be played into the host's virtual microphone.
+    Mic(Vec<u8>),
+    /// One camera picture (JPEG), for the host's virtual camera.
+    Camera(Vec<u8>),
+    /// Whether the viewer wants to hear the host's sound.
+    WantSound(bool),
+    /// The viewer turned their camera off.
+    CameraOff,
+}
+
+const ANSWER: u8 = 0x10;
+const FRAME: u8 = 0x11;
+const CURSOR: u8 = 0x12;
+const CURSOR_SHAPE: u8 = 0x13;
+const CURSOR_CACHED: u8 = 0x14;
+const AUDIO: u8 = 0x15;
+const NOTICE: u8 = 0x16;
+const STATS: u8 = 0x17;
+
+const INPUT: u8 = 0x01;
+const MIC: u8 = 0x02;
+const CAMERA: u8 = 0x03;
+const WANT_SOUND: u8 = 0x04;
+const CAMERA_OFF: u8 = 0x05;
+
+/// Largest pointer image accepted (pixels per side).
+pub const MAX_CURSOR_SIDE: u16 = 128;
+
+fn u16_at(data: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([data[at], data[at + 1]])
+}
+
+impl HostMessage {
+    /// The lane this message travels on.
+    pub fn lane(&self) -> Lane {
+        match self {
+            Self::Frame(_) => Lane::Bulk,
+            Self::Audio(_) => Lane::Audio,
+            _ => Lane::Control,
+        }
+    }
+
+    /// Wire form.
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Answer(yes) => vec![ANSWER, u8::from(*yes)],
+            Self::Frame(data) => [&[FRAME][..], data].concat(),
+            Self::Cursor { x, y, visible } => {
+                let mut out = vec![CURSOR];
+                out.extend_from_slice(&x.to_be_bytes());
+                out.extend_from_slice(&y.to_be_bytes());
+                out.push(u8::from(*visible));
+                out
+            }
+            Self::CursorShape {
+                id,
+                width,
+                height,
+                hot_x,
+                hot_y,
+                bgra,
+            } => {
+                let mut out = vec![CURSOR_SHAPE];
+                out.extend_from_slice(&id.to_be_bytes());
+                for value in [width, height, hot_x, hot_y] {
+                    out.extend_from_slice(&value.to_be_bytes());
+                }
+                out.extend_from_slice(bgra);
+                out
+            }
+            Self::CursorCached(id) => [&[CURSOR_CACHED][..], &id.to_be_bytes()].concat(),
+            Self::Audio(data) => [&[AUDIO][..], data].concat(),
+            Self::Notice(text) => [&[NOTICE][..], text.as_bytes()].concat(),
+            Self::Stats {
+                kbps,
+                rtt_ms,
+                level,
+            } => {
+                let mut out = vec![STATS];
+                out.extend_from_slice(&kbps.to_be_bytes());
+                out.extend_from_slice(&rtt_ms.to_be_bytes());
+                out.push(*level);
+                out
+            }
+        }
+    }
+
+    /// Parse; anything unexpected is an error.
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        let Some((&kind, body)) = data.split_first() else {
+            bail!("empty message");
+        };
+        Ok(match kind {
+            ANSWER if body.len() == 1 => Self::Answer(body[0] == 1),
+            FRAME => Self::Frame(body.to_vec()),
+            CURSOR if body.len() == 5 => Self::Cursor {
+                x: u16_at(body, 0),
+                y: u16_at(body, 2),
+                visible: body[4] != 0,
+            },
+            CURSOR_SHAPE if body.len() >= 12 => {
+                let (width, height) = (u16_at(body, 4), u16_at(body, 6));
+                let (hot_x, hot_y) = (u16_at(body, 8), u16_at(body, 10));
+                ensure!(
+                    (1..=MAX_CURSOR_SIDE).contains(&width)
+                        && (1..=MAX_CURSOR_SIDE).contains(&height)
+                        && hot_x < width
+                        && hot_y < height,
+                    "bad pointer image"
+                );
+                let bgra = body[12..].to_vec();
+                ensure!(
+                    bgra.len() == usize::from(width) * usize::from(height) * 4,
+                    "bad pointer image size"
+                );
+                Self::CursorShape {
+                    id: u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+                    width,
+                    height,
+                    hot_x,
+                    hot_y,
+                    bgra,
+                }
+            }
+            CURSOR_CACHED if body.len() == 4 => {
+                Self::CursorCached(u32::from_be_bytes([body[0], body[1], body[2], body[3]]))
+            }
+            AUDIO => Self::Audio(body.to_vec()),
+            NOTICE if body.len() <= 1024 => {
+                Self::Notice(String::from_utf8_lossy(body).into_owned())
+            }
+            STATS if body.len() == 7 => Self::Stats {
+                kbps: u32::from_be_bytes([body[0], body[1], body[2], body[3]]),
+                rtt_ms: u16_at(body, 4),
+                level: body[6],
+            },
+            _ => bail!("unknown message from the host"),
+        })
+    }
+}
+
+impl ViewerMessage {
+    /// The lane this message travels on.
+    pub fn lane(&self) -> Lane {
+        match self {
+            Self::Mic(_) => Lane::Audio,
+            Self::Camera(_) => Lane::Media,
+            _ => Lane::Control,
+        }
+    }
+
+    /// Wire form.
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Input(input) => [&[INPUT][..], &input.encode()].concat(),
+            Self::Mic(data) => [&[MIC][..], data].concat(),
+            Self::Camera(data) => [&[CAMERA][..], data].concat(),
+            Self::WantSound(on) => vec![WANT_SOUND, u8::from(*on)],
+            Self::CameraOff => vec![CAMERA_OFF],
+        }
+    }
+
+    /// Parse; anything unexpected is an error.
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        let Some((&kind, body)) = data.split_first() else {
+            bail!("empty message");
+        };
+        Ok(match kind {
+            INPUT => Self::Input(Input::decode(body)?),
+            MIC if !body.is_empty() => Self::Mic(body.to_vec()),
+            CAMERA if !body.is_empty() => Self::Camera(body.to_vec()),
+            WANT_SOUND if body.len() == 1 => Self::WantSound(body[0] == 1),
+            CAMERA_OFF if body.is_empty() => Self::CameraOff,
+            _ => bail!("unknown message from the viewer"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_messages_roundtrip() {
+        for message in [
+            HostMessage::Answer(true),
+            HostMessage::Answer(false),
+            HostMessage::Frame(vec![1, 2, 3]),
+            HostMessage::Cursor {
+                x: 1,
+                y: 65535,
+                visible: true,
+            },
+            HostMessage::CursorShape {
+                id: 7,
+                width: 2,
+                height: 1,
+                hot_x: 1,
+                hot_y: 0,
+                bgra: vec![9; 8],
+            },
+            HostMessage::CursorCached(7),
+            HostMessage::Audio(vec![5; 40]),
+            HostMessage::Notice("hello".into()),
+            HostMessage::Stats {
+                kbps: 1500,
+                rtt_ms: 120,
+                level: 2,
+            },
+        ] {
+            assert_eq!(HostMessage::decode(&message.encode()).unwrap(), message);
+        }
+        assert_eq!(HostMessage::Frame(vec![]).lane(), Lane::Bulk);
+        assert_eq!(HostMessage::Audio(vec![]).lane(), Lane::Audio);
+    }
+
+    #[test]
+    fn viewer_messages_roundtrip() {
+        for message in [
+            ViewerMessage::Input(Input::Move { x: 3, y: 4 }),
+            ViewerMessage::Mic(vec![1; 30]),
+            ViewerMessage::Camera(vec![0xFF, 0xD8]),
+            ViewerMessage::WantSound(false),
+            ViewerMessage::CameraOff,
+        ] {
+            assert_eq!(ViewerMessage::decode(&message.encode()).unwrap(), message);
+        }
+        assert_eq!(ViewerMessage::Camera(vec![1]).lane(), Lane::Media);
+    }
+
+    #[test]
+    fn malformed_messages_are_rejected() {
+        assert!(HostMessage::decode(&[]).is_err());
+        assert!(HostMessage::decode(&[CURSOR, 0, 0]).is_err());
+        // Pointer image claiming 200x200.
+        let mut shape = vec![CURSOR_SHAPE, 0, 0, 0, 1, 0, 200, 0, 200, 0, 0, 0, 0];
+        shape.extend(vec![0; 200 * 200 * 4]);
+        assert!(HostMessage::decode(&shape).is_err());
+        // Pixel data of the wrong length.
+        assert!(
+            HostMessage::decode(&[CURSOR_SHAPE, 0, 0, 0, 1, 0, 2, 0, 2, 0, 0, 0, 0, 1]).is_err()
+        );
+        assert!(ViewerMessage::decode(&[0x7E]).is_err());
+        assert!(ViewerMessage::decode(&[WANT_SOUND]).is_err());
+        assert!(ViewerMessage::decode(&[INPUT, 2, 9, 1]).is_err());
+    }
+}

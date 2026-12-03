@@ -21,8 +21,8 @@ async fn main() -> Result<()> {
                 .unwrap_or_else(|_| "harbor_hub=info".into()),
         )
         .init();
-    let listen = setting("--listen", "HARBOR_HUB_LISTEN", "0.0.0.0:47900");
-    let data = PathBuf::from(setting("--data", "HARBOR_HUB_DATA", "./hub-data"));
+    let listen = setting("--listen", "HELM_HUB_LISTEN", "0.0.0.0:47900");
+    let data = PathBuf::from(setting("--data", "HELM_HUB_DATA", "./hub-data"));
     let listener = TcpListener::bind(&listen)
         .await
         .with_context(|| format!("cannot listen on {listen}"))?;

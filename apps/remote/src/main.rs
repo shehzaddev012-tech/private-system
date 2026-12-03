@@ -1,7 +1,9 @@
-//! Harbor remote desktop: share this computer, or control another one, through a hub.
+//! Helm remote desktop: share this computer, or control another one, through a hub.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod camera;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
@@ -29,6 +31,8 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = match args.as_slice() {
         ["view", hub, id] => viewer::run_child(hub, id),
+        ["install-camera"] => i32::from(camera::install().is_err()),
+        ["uninstall-camera"] => i32::from(camera::uninstall().is_err()),
         _ => ui::run(),
     };
     std::process::exit(code);
@@ -36,6 +40,6 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("Harbor remote desktop runs on Windows only.");
+    eprintln!("Vatt remote desktop runs on Windows only.");
     std::process::exit(1);
 }

@@ -9,6 +9,6 @@ $env:CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS = "-C linker-flavor=ld.lld
 cargo build --release --locked -p harbor-hub --target x86_64-unknown-linux-musl
 if ($LASTEXITCODE -ne 0) { exit 1 }
 New-Item -ItemType Directory -Force dist\hub | Out-Null
-Copy-Item "$env:CARGO_TARGET_DIR\x86_64-unknown-linux-musl\release\harbor-hub" dist\hub\harbor-hub -Force
+Copy-Item "$env:CARGO_TARGET_DIR\x86_64-unknown-linux-musl\release\helm-hub" dist\hub\helm-hub -Force
 Copy-Item deploy\hub\install.sh dist\hub\install.sh -Force
-"Built dist\hub (harbor-hub + install.sh)"
+"Built dist\hub (helm-hub + install.sh)"

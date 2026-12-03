@@ -1,6 +1,6 @@
 [package]
 name = "harbor-hub"
-description = "Harbor hub: gives hosts their ID and joins viewers to them. Sees only ciphertext."
+description = "Helm hub: gives hosts their ID and joins viewers to them. Sees only ciphertext."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [[bin]]
-name = "harbor-hub"
+name = "helm-hub"
 path = "src/main.rs"
 
 [dependencies]

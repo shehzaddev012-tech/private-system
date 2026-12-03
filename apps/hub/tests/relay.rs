@@ -9,7 +9,11 @@ use std::{
 use anyhow::Result;
 use harbor_crypto::Identity;
 use harbor_hub::{serve, Config};
-use harbor_link::{channel, client, password, proto::*};
+use harbor_link::{
+    channel::{self, Lane},
+    client, password,
+    proto::*,
+};
 use tokio::{net::TcpListener, runtime::Runtime};
 
 struct TestHub {

@@ -1,4 +1,4 @@
-//! The Harbor hub.
+//! The Helm hub.
 //!
 //! Hosts register with a public key and are given a nine-digit id. A viewer names an id;
 //! the hub tells that host, the host opens a second connection, and the hub joins the two

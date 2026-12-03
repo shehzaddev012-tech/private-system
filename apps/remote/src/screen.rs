@@ -6,7 +6,7 @@
 use std::{mem, ptr};
 
 use anyhow::{anyhow, bail, ensure, Result};
-use jpeg_encoder::{ColorType, Encoder};
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use windows_sys::Win32::{
     Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
@@ -15,7 +15,8 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{
         DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING,
-        DI_NORMAL, ICONINFO, SM_CXSCREEN, SM_CYSCREEN,
+        DI_NORMAL, ICONINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
     },
 };
 use zune_jpeg::{
@@ -24,7 +25,8 @@ use zune_jpeg::{
 };
 
 const TILE: usize = 128;
-const QUALITY: u8 = 70;
+/// From this JPEG quality up, colour is kept at full resolution.
+const SHARP_COLOUR_FROM: u8 = 50;
 const MAX_SIDE: usize = 16_384;
 
 /// 32-bit BGRA pixels, top row first.
@@ -35,13 +37,19 @@ pub struct Image {
     pub pixels: Vec<u8>,
 }
 
-/// Capture the primary monitor, including the mouse pointer.
-pub fn capture() -> Result<Image> {
+/// Capture the whole desktop. The pointer is drawn in only if `with_cursor`; sessions
+/// send it separately so it can move without waiting for a frame.
+pub fn capture(with_cursor: bool) -> Result<Image> {
     // SAFETY: every GDI object created here is released before returning, and the
     // DIB section is exactly width * height * 4 bytes.
     unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN);
-        let height = GetSystemMetrics(SM_CYSCREEN);
+        // The whole desktop, so every monitor is shared as one picture.
+        let (left, top) = (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        );
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
         ensure!(width > 0 && height > 0, "no screen");
         let screen = GetDC(ptr::null_mut());
         ensure!(!screen.is_null(), "no screen device");
@@ -74,7 +82,9 @@ pub fn capture() -> Result<Image> {
             let image = if copied == 0 {
                 Err(anyhow!("screen is not capturable right now"))
             } else {
-                draw_cursor(memory);
+                if with_cursor {
+                    draw_cursor(memory, left, top);
+                }
                 let length = width as usize * height as usize * 4;
                 Ok(Image {
                     width: width as usize,
@@ -98,7 +108,7 @@ pub fn capture() -> Result<Image> {
 
 /// # Safety
 /// `target` must be a valid device context.
-unsafe fn draw_cursor(target: HDC) {
+unsafe fn draw_cursor(target: HDC, left: i32, top: i32) {
     let mut cursor: CURSORINFO = mem::zeroed();
     cursor.cbSize = mem::size_of::<CURSORINFO>() as u32;
     if GetCursorInfo(&mut cursor) == 0 || cursor.flags != CURSOR_SHOWING {
@@ -110,8 +120,8 @@ unsafe fn draw_cursor(target: HDC) {
     }
     DrawIconEx(
         target,
-        cursor.ptScreenPos.x - icon.xHotspot as i32,
-        cursor.ptScreenPos.y - icon.yHotspot as i32,
+        cursor.ptScreenPos.x - left - icon.xHotspot as i32,
+        cursor.ptScreenPos.y - top - icon.yHotspot as i32,
         cursor.hCursor,
         0,
         0,
@@ -124,13 +134,16 @@ unsafe fn draw_cursor(target: HDC) {
 }
 
 /// Encode the tiles of `now` that differ from `before`. `None` if nothing changed.
-pub fn encode_changes(before: Option<&Image>, now: &Image) -> Result<Option<Vec<u8>>> {
+#[cfg(test)]
+pub fn encode_changes(before: Option<&Image>, now: &Image, quality: u8) -> Result<Option<Vec<u8>>> {
+    encode_tiles(now, &changed_tiles(before, now), quality)
+}
+
+/// Top-left corners of the tiles of `now` that differ from `before` (all of them when
+/// `before` is missing or a different size).
+pub fn changed_tiles(before: Option<&Image>, now: &Image) -> Vec<(usize, usize)> {
     let before = before.filter(|b| b.width == now.width && b.height == now.height);
-    let mut out = Vec::new();
-    out.extend_from_slice(&u16::try_from(now.width)?.to_be_bytes());
-    out.extend_from_slice(&u16::try_from(now.height)?.to_be_bytes());
-    let header = out.len();
-    let mut tile = Vec::with_capacity(TILE * TILE * 4);
+    let mut tiles = Vec::new();
     for y in (0..now.height).step_by(TILE) {
         let h = TILE.min(now.height - y);
         for x in (0..now.width).step_by(TILE) {
@@ -139,23 +152,201 @@ pub fn encode_changes(before: Option<&Image>, now: &Image) -> Result<Option<Vec<
                 let start = ((y + r) * now.width + x) * 4;
                 start..start + w * 4
             };
-            if before.is_some_and(|b| (0..h).all(|r| b.pixels[row(r)] == now.pixels[row(r)])) {
-                continue;
+            if !before.is_some_and(|b| (0..h).all(|r| b.pixels[row(r)] == now.pixels[row(r)])) {
+                tiles.push((x, y));
             }
-            tile.clear();
-            for r in 0..h {
-                tile.extend_from_slice(&now.pixels[row(r)]);
-            }
-            let mut jpeg = Vec::new();
-            Encoder::new(&mut jpeg, QUALITY).encode(&tile, w as u16, h as u16, ColorType::Bgra)?;
-            for value in [x, y, w, h] {
-                out.extend_from_slice(&(value as u16).to_be_bytes());
-            }
-            out.extend_from_slice(&u32::try_from(jpeg.len())?.to_be_bytes());
-            out.extend_from_slice(&jpeg);
         }
     }
-    Ok((out.len() > header).then_some(out))
+    tiles
+}
+
+/// A frame message carrying the given tiles of `now` at `quality`. `None` if no tiles.
+pub fn encode_tiles(now: &Image, tiles: &[(usize, usize)], quality: u8) -> Result<Option<Vec<u8>>> {
+    if tiles.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&u16::try_from(now.width)?.to_be_bytes());
+    out.extend_from_slice(&u16::try_from(now.height)?.to_be_bytes());
+    let mut tile = Vec::with_capacity(TILE * TILE * 4);
+    for &(x, y) in tiles {
+        let (w, h) = (TILE.min(now.width - x), TILE.min(now.height - y));
+        tile.clear();
+        for r in 0..h {
+            let start = ((y + r) * now.width + x) * 4;
+            tile.extend_from_slice(&now.pixels[start..start + w * 4]);
+        }
+        let mut jpeg = Vec::new();
+        let mut encoder = Encoder::new(&mut jpeg, quality);
+        // Full colour resolution: halving it (the JPEG default) is what makes coloured
+        // text and thin lines look smeared. Only the lowest qualities save bytes there.
+        if quality >= SHARP_COLOUR_FROM {
+            encoder.set_sampling_factor(SamplingFactor::R_4_4_4);
+        }
+        encoder.encode(&tile, w as u16, h as u16, ColorType::Bgra)?;
+        for value in [x, y, w, h] {
+            out.extend_from_slice(&(value as u16).to_be_bytes());
+        }
+        out.extend_from_slice(&u32::try_from(jpeg.len())?.to_be_bytes());
+        out.extend_from_slice(&jpeg);
+    }
+    Ok(Some(out))
+}
+
+/// Area-average downscale to `width` x `height` (each at most the source size).
+pub fn resize(src: &Image, width: usize, height: usize) -> Image {
+    let (width, height) = (width.clamp(1, src.width), height.clamp(1, src.height));
+    let mut pixels = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let (y0, y1) = (
+            y * src.height / height,
+            ((y + 1) * src.height / height).max(y * src.height / height + 1),
+        );
+        for x in 0..width {
+            let (x0, x1) = (
+                x * src.width / width,
+                ((x + 1) * src.width / width).max(x * src.width / width + 1),
+            );
+            let mut sum = [0u32; 4];
+            for sy in y0..y1 {
+                let row = &src.pixels[(sy * src.width + x0) * 4..(sy * src.width + x1) * 4];
+                for px in row.as_chunks::<4>().0 {
+                    for c in 0..4 {
+                        sum[c] += u32::from(px[c]);
+                    }
+                }
+            }
+            let count = ((y1 - y0) * (x1 - x0)) as u32;
+            let at = (y * width + x) * 4;
+            for c in 0..4 {
+                pixels[at + c] = (sum[c] / count) as u8;
+            }
+        }
+    }
+    Image {
+        width,
+        height,
+        pixels,
+    }
+}
+
+/// A pointer image: size, hotspot and straight-alpha BGRA pixels.
+pub struct CursorImage {
+    pub width: usize,
+    pub height: usize,
+    pub hot_x: usize,
+    pub hot_y: usize,
+    pub bgra: Vec<u8>,
+}
+
+/// Where the pointer is on the captured desktop (0..=65535 each way), whether it is
+/// shown, and its handle (identifies the shape).
+pub fn cursor_state() -> Option<(u16, u16, bool, usize)> {
+    // SAFETY: plain queries with properly sized structures.
+    unsafe {
+        let mut cursor: CURSORINFO = mem::zeroed();
+        cursor.cbSize = mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut cursor) == 0 {
+            return None;
+        }
+        let (left, top) = (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+        );
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2);
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2);
+        let scale = |v: i32, size: i32| {
+            ((i64::from(v.clamp(0, size - 1)) * 65535) / i64::from(size - 1)) as u16
+        };
+        Some((
+            scale(cursor.ptScreenPos.x - left, width),
+            scale(cursor.ptScreenPos.y - top, height),
+            cursor.flags == CURSOR_SHOWING,
+            cursor.hCursor as usize,
+        ))
+    }
+}
+
+/// Render a pointer into BGRA with alpha, by drawing it on black and on white.
+pub fn cursor_image(handle: usize) -> Option<CursorImage> {
+    // SAFETY: every GDI object created here is released before returning.
+    unsafe {
+        let cursor = handle as windows_sys::Win32::UI::WindowsAndMessaging::HCURSOR;
+        let mut icon: ICONINFO = mem::zeroed();
+        if GetIconInfo(cursor, &mut icon) == 0 {
+            return None;
+        }
+        let (hot_x, hot_y) = (icon.xHotspot as usize, icon.yHotspot as usize);
+        DeleteObject(icon.hbmMask);
+        DeleteObject(icon.hbmColor);
+        let size = GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CXCURSOR)
+            .clamp(16, 128);
+        let screen = GetDC(ptr::null_mut());
+        let render = |fill: u8| -> Option<Vec<u8>> {
+            let memory = CreateCompatibleDC(screen);
+            let mut info: BITMAPINFO = mem::zeroed();
+            info.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = size;
+            info.bmiHeader.biHeight = -size;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            let mut bits = ptr::null_mut();
+            let bitmap =
+                CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            if memory.is_null() || bitmap.is_null() || bits.is_null() {
+                return None;
+            }
+            let length = (size * size * 4) as usize;
+            ptr::write_bytes(bits.cast::<u8>(), fill, length);
+            let previous = SelectObject(memory, bitmap);
+            DrawIconEx(
+                memory,
+                0,
+                0,
+                cursor,
+                size,
+                size,
+                0,
+                ptr::null_mut(),
+                DI_NORMAL,
+            );
+            let out = std::slice::from_raw_parts(bits.cast::<u8>(), length).to_vec();
+            SelectObject(memory, previous);
+            DeleteObject(bitmap);
+            DeleteDC(memory);
+            Some(out)
+        };
+        let on_black = render(0);
+        let on_white = render(255);
+        ReleaseDC(ptr::null_mut(), screen);
+        let (black, white) = (on_black?, on_white?);
+        let mut bgra = vec![0u8; black.len()];
+        for i in (0..black.len()).step_by(4) {
+            // alpha = 1 - (white - black); colour = black / alpha.
+            let diff = (0..3)
+                .map(|c| i32::from(white[i + c]) - i32::from(black[i + c]))
+                .sum::<i32>()
+                / 3;
+            let alpha = (255 - diff).clamp(0, 255);
+            for c in 0..3 {
+                bgra[i + c] = if alpha == 0 {
+                    0
+                } else {
+                    (i32::from(black[i + c]) * 255 / alpha).min(255) as u8
+                };
+            }
+            bgra[i + 3] = alpha as u8;
+        }
+        let size = size as usize;
+        Some(CursorImage {
+            width: size,
+            height: size,
+            hot_x: hot_x.min(size - 1),
+            hot_y: hot_y.min(size - 1),
+            bgra,
+        })
+    }
 }
 
 fn take<'a>(data: &mut &'a [u8], count: usize) -> Result<&'a [u8]> {
@@ -240,15 +431,105 @@ mod tests {
     fn only_changes_are_sent_and_colours_survive() {
         let first = solid(300, 200, [200, 100, 30, 255]);
         let mut shown = Image::default();
-        apply(&mut shown, &encode_changes(None, &first).unwrap().unwrap()).unwrap();
+        apply(
+            &mut shown,
+            &encode_changes(None, &first, 70).unwrap().unwrap(),
+        )
+        .unwrap();
         assert!(close_to(&shown, &first));
-        assert!(encode_changes(Some(&first), &first).unwrap().is_none());
+        assert!(encode_changes(Some(&first), &first, 70).unwrap().is_none());
 
         let mut second = first.clone();
         second.pixels[..4].copy_from_slice(&[0, 0, 0, 255]);
-        let full = encode_changes(None, &second).unwrap().unwrap();
-        let delta = encode_changes(Some(&first), &second).unwrap().unwrap();
+        let full = encode_changes(None, &second, 70).unwrap().unwrap();
+        let delta = encode_changes(Some(&first), &second, 70).unwrap().unwrap();
         assert!(delta.len() < full.len() / 2);
+    }
+
+    /// The real screen, sent at the moving-picture quality and then sharpened the way a
+    /// still screen is: the viewer's copy must end up practically identical.
+    #[test]
+    fn a_still_screen_ends_up_nearly_exact() {
+        let Ok(now) = capture(false) else {
+            return;
+        };
+        let tiles = changed_tiles(None, &now);
+        let mut shown = Image::default();
+        apply(
+            &mut shown,
+            &encode_tiles(&now, &tiles, 80).unwrap().unwrap(),
+        )
+        .unwrap();
+        let error = |shown: &Image| {
+            let sum: u64 = shown
+                .pixels
+                .iter()
+                .zip(&now.pixels)
+                .enumerate()
+                .filter(|(i, _)| i % 4 != 3)
+                .map(|(_, (a, b))| u64::from(a.abs_diff(*b)))
+                .sum();
+            sum as f64 / (now.pixels.len() as f64 * 0.75)
+        };
+        let moving = error(&shown);
+        apply(
+            &mut shown,
+            &encode_tiles(&now, &tiles, 95).unwrap().unwrap(),
+        )
+        .unwrap();
+        let still = error(&shown);
+        eprintln!("mean error per colour value: moving {moving:.2}, sharpened {still:.2}");
+        assert!(still < 1.5, "sharpened screen still differs by {still:.2}");
+        assert!(still < moving);
+    }
+
+    /// Coloured one-pixel detail (like text on a coloured background) must survive.
+    #[test]
+    fn colour_detail_stays_sharp() {
+        let mut image = solid(128, 128, [255, 255, 255, 255]);
+        for (i, px) in image.pixels.chunks_mut(4).enumerate() {
+            if (i % 128) % 2 == 0 {
+                px.copy_from_slice(&[0, 0, 255, 255]); // red columns on white
+            }
+        }
+        let frame = encode_tiles(&image, &[(0, 0)], 80).unwrap().unwrap();
+        let mut shown = Image::default();
+        apply(&mut shown, &frame).unwrap();
+        let error: u64 = shown
+            .pixels
+            .iter()
+            .zip(&image.pixels)
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        let mean = error as f64 / image.pixels.len() as f64;
+        assert!(mean < 12.0, "colour detail smeared: mean error {mean:.1}");
+    }
+
+    #[test]
+    fn resize_averages_and_keeps_colour() {
+        let big = solid(301, 200, [10, 20, 30, 255]);
+        let small = resize(&big, 150, 100);
+        assert_eq!((small.width, small.height), (150, 100));
+        assert!(small.pixels.chunks(4).all(|p| p == [10, 20, 30, 255]));
+    }
+
+    #[test]
+    fn the_pointer_can_be_read() {
+        let Some((_, _, _, handle)) = cursor_state() else {
+            return;
+        };
+        if handle == 0 {
+            return;
+        }
+        let image = cursor_image(handle).expect("pointer image");
+        assert!(
+            image.bgra.chunks(4).any(|p| p[3] > 200),
+            "pointer has opaque pixels"
+        );
+        assert!(
+            image.bgra.chunks(4).any(|p| p[3] == 0),
+            "pointer has transparent pixels"
+        );
     }
 
     #[test]
@@ -264,12 +545,12 @@ mod tests {
     /// Captures this machine's real screen and checks it survives the trip.
     #[test]
     fn real_screen_capture_roundtrips() {
-        let Ok(now) = capture() else {
+        let Ok(now) = capture(true) else {
             // No interactive desktop (locked screen or a service session).
             eprintln!("screen not capturable here");
             return;
         };
-        let frame = encode_changes(None, &now).unwrap().unwrap();
+        let frame = encode_changes(None, &now, 70).unwrap().unwrap();
         let mut shown = Image::default();
         apply(&mut shown, &frame).unwrap();
         assert_eq!((shown.width, shown.height), (now.width, now.height));

@@ -1,4 +1,4 @@
-//! What this computer remembers between runs, under `%APPDATA%\Harbor`:
+//! What this computer remembers between runs, under `%APPDATA%\Helm`:
 //! its identity key and access password (both sealed with Windows DPAPI for this user)
 //! and the server address.
 
@@ -11,13 +11,13 @@ use harbor_crypto::{
 };
 use harbor_link::password;
 
-/// Address of the hub baked in at build time (`HARBOR_HUB=1.2.3.4:47900 cargo build`).
-const BUILT_IN_HUB: Option<&str> = option_env!("HARBOR_HUB");
+/// Address of the hub baked in at build time (`HELM_HUB=1.2.3.4:47900 cargo build`).
+const BUILT_IN_HUB: Option<&str> = option_env!("HELM_HUB");
 
 fn dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map_or_else(|| PathBuf::from("."), PathBuf::from)
-        .join("Harbor")
+        .join("Helm")
 }
 
 fn keys() -> DpapiKeyStore {
@@ -70,4 +70,128 @@ pub fn hub() -> String {
 pub fn save_hub(address: &str) -> Result<()> {
     fs::create_dir_all(dir()).context("cannot create settings folder")?;
     fs::write(dir().join("server.txt"), address.trim()).context("cannot save the server address")
+}
+
+fn setting_path() -> PathBuf {
+    dir().join("settings.txt")
+}
+
+fn flag(name: &str) -> bool {
+    fs::read_to_string(setting_path())
+        .map(|text| text.lines().any(|line| line.trim() == format!("{name}=1")))
+        .unwrap_or(false)
+}
+
+fn set_flag(name: &str, on: bool) -> Result<()> {
+    let text = fs::read_to_string(setting_path()).unwrap_or_default();
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|line| !line.starts_with(&format!("{name}=")))
+        .map(str::to_string)
+        .collect();
+    lines.push(format!("{name}={}", u8::from(on)));
+    fs::create_dir_all(dir()).context("cannot create settings folder")?;
+    fs::write(
+        setting_path(),
+        lines.join(
+            "
+",
+        ),
+    )
+    .context("cannot save settings")
+}
+
+/// Whether connections are accepted without asking the person at this computer. Off by default.
+pub fn unattended() -> bool {
+    flag("unattended")
+}
+
+/// Turn unattended access on or off.
+pub fn set_unattended(on: bool) -> Result<()> {
+    set_flag("unattended", on)
+}
+
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_NAME: &str = "Vatt";
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+/// Whether Helm starts (in the tray) when this user signs in to Windows.
+pub fn autostart() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+    };
+    let (key_path, name) = (wide(RUN_KEY), wide(RUN_NAME));
+    // SAFETY: NUL-terminated strings; the key is closed again.
+    unsafe {
+        let mut key = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_path.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != 0
+        {
+            return false;
+        }
+        let found = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) == 0;
+        RegCloseKey(key);
+        found
+    }
+}
+
+/// Start Helm in the tray when this user signs in, or stop doing so.
+pub fn set_autostart(on: bool) -> Result<()> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER,
+        KEY_SET_VALUE, REG_SZ,
+    };
+    let (key_path, name) = (wide(RUN_KEY), wide(RUN_NAME));
+    let command = wide(&format!(
+        "\"{}\" --tray",
+        std::env::current_exe()?.display()
+    ));
+    // SAFETY: NUL-terminated strings; the key is closed again.
+    unsafe {
+        let mut key = std::ptr::null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            key_path.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut key,
+        ) != 0
+        {
+            anyhow::bail!("cannot open the Windows startup list");
+        }
+        // Earlier builds used another name; never start twice.
+        let _ = RegDeleteValueW(key, wide("Helm").as_ptr());
+        let _ = RegDeleteValueW(key, wide("Malik").as_ptr());
+        let status = if on {
+            RegSetValueExW(
+                key,
+                name.as_ptr(),
+                0,
+                REG_SZ,
+                command.as_ptr().cast(),
+                (command.len() * 2) as u32,
+            )
+        } else {
+            let _ = RegDeleteValueW(key, name.as_ptr());
+            0
+        };
+        RegCloseKey(key);
+        anyhow::ensure!(status == 0, "cannot change the Windows startup list");
+    }
+    Ok(())
 }

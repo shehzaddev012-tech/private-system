@@ -7,24 +7,30 @@
 use std::{
     io::{BufRead, Write},
     ptr,
-    sync::{mpsc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        mpsc, Mutex, OnceLock,
+    },
     thread,
     time::Duration,
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
 use harbor_link::{
-    channel::{self, MAX_FRAME_MESSAGE},
-    client,
+    channel, client,
     input::Input,
     password, proto,
+    session::{HostMessage, ViewerMessage},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+        HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::{
+            GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_MENU, VK_RETURN,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -39,15 +45,62 @@ const KILL_FOCUS: u32 = 0x0008;
 const KEEPALIVE: Duration = Duration::from_secs(10);
 
 static SCREEN: Mutex<Option<Image>> = Mutex::new(None);
-static OUTGOING: OnceLock<mpsc::Sender<Input>> = OnceLock::new();
+static OUTGOING: OnceLock<mpsc::Sender<ViewerMessage>> = OnceLock::new();
+/// Remote pointer: x << 17 | y << 1 | visible.
+static REMOTE_CURSOR: AtomicU64 = AtomicU64::new(0);
+/// Last position this viewer asked for: x << 16 | y.
+static LAST_SENT: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Pointer shapes received: (id, cursor handle, hot x, hot y).
+static CURSORS: Mutex<Vec<(u32, isize, i32, i32)>> = Mutex::new(Vec::new());
+/// Index into CURSORS of the current shape, or usize::MAX.
+static CURRENT_CURSOR: AtomicUsize = AtomicUsize::new(usize::MAX);
+static STATUS: Mutex<String> = Mutex::new(String::new());
+/// Latest message from the other computer and when it came; shown for a while.
+static NOTICE: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+const NOTICE_FOR: Duration = Duration::from_secs(20);
+static SOUND_ON: AtomicBool = AtomicBool::new(true);
+/// The microphone, once started, and the echo-canceller half it needs.
+static MIC: Mutex<Option<helm_audio::MicCapture>> = Mutex::new(None);
+static ECHO: Mutex<Option<helm_audio::EchoCapture>> = Mutex::new(None);
+const ID_MIC: usize = 202;
+const ID_CAMERA: usize = 203;
+const ID_FULLSCREEN: usize = 204;
+static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+static TOOLBAR_SHOWN: AtomicBool = AtomicBool::new(true);
+static FULL_BUTTON: AtomicIsize = AtomicIsize::new(0);
+/// Whether full screen was considered for the first picture yet.
+static FIRST_PICTURE: AtomicBool = AtomicBool::new(true);
+static CAMERA: Mutex<Option<helm_camera::CameraCapture>> = Mutex::new(None);
+/// Camera pictures per second sent at most; the link drops stale ones anyway.
+const CAMERA_FPS: u32 = 15;
+/// (sound button, mic button, status text, camera button) child windows.
+static TOOLBAR: OnceLock<(isize, isize, isize, isize)> = OnceLock::new();
+const WM_STATUS: u32 = WM_APP + 3;
+const WM_CURSOR_MOVED: u32 = WM_APP + 4;
+const ID_SOUND: usize = 201;
+/// Height of the control strip above the picture, in 96-dpi pixels.
+const TOOLBAR_HEIGHT: i32 = 34;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
 fn forward(input: Input) {
+    if let Input::Move { x, y } = input {
+        LAST_SENT.store(u32::from(x) << 16 | u32::from(y), Ordering::Relaxed);
+    }
+    send_message(ViewerMessage::Input(input));
+}
+
+fn send_message(message: ViewerMessage) {
     if let Some(queue) = OUTGOING.get() {
-        let _ = queue.send(input);
+        let _ = queue.send(message);
+    }
+}
+
+fn set_status(text: String) {
+    if let Ok(mut status) = STATUS.lock() {
+        *status = text;
     }
 }
 
@@ -89,15 +142,26 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
         }
     })?;
     report("status", "Waiting for the other person to click Allow...");
-    let answer = receiver.receive(1).context(
+    let (_, answer) = receiver.receive().context(
         "could not connect: the password is wrong, or the other person closed the connection",
     )?;
-    ensure!(answer == b"Y", "the other person declined the connection");
+    ensure!(
+        HostMessage::decode(&answer).map_err(|_| anyhow!(
+            "the other computer runs an older version of Vatt: install the latest from              vatt.trademint.online on both computers"
+        ))? == HostMessage::Answer(true),
+        "the other person declined the connection"
+    );
+    receiver.set_limit(channel::Lane::Media, 0);
+    // Pointer images can be up to 128x128.
+    receiver.set_limit(channel::Lane::Control, 256 * 1024);
     report("connected", "");
 
-    let title = format!("Harbor - {}", proto::format_id(id));
+    let title = format!("Vatt - {}", proto::format_id(id));
     let window = create_window(&title)?;
-    let (queue, outgoing) = mpsc::channel::<Input>();
+    // Full size: the remote screen is shown as large, and so as sharp, as possible.
+    // SAFETY: a window this thread just created.
+    unsafe { ShowWindow(window, SW_MAXIMIZE) };
+    let (queue, outgoing) = mpsc::channel::<ViewerMessage>();
     OUTGOING
         .set(queue)
         .map_err(|_| anyhow!("viewer already running"))?;
@@ -105,34 +169,136 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
     thread::spawn(move || loop {
         let first = match outgoing.recv_timeout(KEEPALIVE) {
             Ok(input) => input,
-            Err(mpsc::RecvTimeoutError::Timeout) => Input::Ping,
+            Err(mpsc::RecvTimeoutError::Timeout) => ViewerMessage::Input(Input::Ping),
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         let mut batch = vec![first];
         batch.extend(outgoing.try_iter());
-        for (index, input) in batch.iter().enumerate() {
+        for (index, message) in batch.iter().enumerate() {
             // Only the latest of consecutive mouse positions matters.
-            let stale = matches!(input, Input::Move { .. })
-                && matches!(batch.get(index + 1), Some(Input::Move { .. }));
-            if !stale && sender.send(&input.encode()).is_err() {
+            let is_move = |m: Option<&ViewerMessage>| {
+                matches!(m, Some(ViewerMessage::Input(Input::Move { .. })))
+            };
+            let stale = is_move(Some(message)) && is_move(batch.get(index + 1));
+            if !stale && sender.send(message.lane(), message.encode()).is_err() {
                 return;
             }
         }
     });
 
+    // The other computer's sound on our speakers. The echo canceller listens to what
+    // we play so the microphone does not send it back into the meeting.
+    let (render, capture) = helm_audio::echo_link();
+    if let Ok(mut echo) = ECHO.lock() {
+        *echo = Some(capture);
+    }
+    let speakers = match helm_audio::Player::start(Default::default(), Some(render)) {
+        Ok(player) => Some(player),
+        Err(error) => {
+            set_status(format!("No sound: {error:#}"));
+            None
+        }
+    };
+
     let target = window as usize;
     thread::spawn(move || {
         let mut image = Image::default();
-        while let Ok(frame) = receiver.receive(MAX_FRAME_MESSAGE) {
-            if screen::apply(&mut image, &frame).is_err() {
-                break;
-            }
-            if let Ok(mut shared) = SCREEN.lock() {
-                *shared = Some(image.clone());
-            }
+        let post = |message: u32| {
             // SAFETY: posting to a window handle is thread-safe; a stale handle fails.
-            unsafe { PostMessageW(target as HWND, WM_FRAME, 0, 0) };
-            forward(Input::FrameDone);
+            unsafe { PostMessageW(target as HWND, message, 0, 0) };
+        };
+        while let Ok((_, data)) = receiver.receive() {
+            let Ok(message) = HostMessage::decode(&data) else {
+                break;
+            };
+            match message {
+                HostMessage::Frame(frame) => {
+                    if screen::apply(&mut image, &frame).is_err() {
+                        break;
+                    }
+                    if let Ok(mut shared) = SCREEN.lock() {
+                        *shared = Some(image.clone());
+                    }
+                    post(WM_FRAME);
+                    forward(Input::FrameDone);
+                }
+                HostMessage::Cursor { x, y, visible } => {
+                    let packed = u64::from(x) << 17 | u64::from(y) << 1 | u64::from(visible);
+                    REMOTE_CURSOR.store(packed, Ordering::Relaxed);
+                    post(WM_CURSOR_MOVED);
+                }
+                HostMessage::CursorShape {
+                    id,
+                    width,
+                    height,
+                    hot_x,
+                    hot_y,
+                    bgra,
+                } => {
+                    // SAFETY: the pixel buffer matches the stated size (checked on decode).
+                    let handle = unsafe {
+                        make_cursor(
+                            width.into(),
+                            height.into(),
+                            hot_x.into(),
+                            hot_y.into(),
+                            &bgra,
+                        )
+                    };
+                    if handle != 0 {
+                        if let Ok(mut cursors) = CURSORS.lock() {
+                            cursors.push((id, handle, hot_x.into(), hot_y.into()));
+                            CURRENT_CURSOR.store(cursors.len() - 1, Ordering::Relaxed);
+                        }
+                        post(WM_CURSOR_MOVED);
+                    }
+                }
+                HostMessage::CursorCached(id) => {
+                    if let Some(index) = CURSORS
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.iter().rposition(|(known, ..)| *known == id))
+                    {
+                        CURRENT_CURSOR.store(index, Ordering::Relaxed);
+                        post(WM_CURSOR_MOVED);
+                    }
+                }
+                HostMessage::Stats {
+                    kbps,
+                    rtt_ms,
+                    level,
+                } => {
+                    let speed = if kbps >= 1000 {
+                        format!("{:.1} Mbit/s", f64::from(kbps) / 1000.0)
+                    } else {
+                        format!("{kbps} kbit/s")
+                    };
+                    let mut line = format!(
+                        "{speed}   ·   {rtt_ms} ms   ·   picture quality {}/7",
+                        7 - u32::from(level)
+                    );
+                    if let Some((notice, at)) = NOTICE.lock().ok().and_then(|n| n.clone()) {
+                        if at.elapsed() < NOTICE_FOR {
+                            line = format!("{notice}   ({line})");
+                        }
+                    }
+                    set_status(line);
+                    post(WM_STATUS);
+                }
+                HostMessage::Notice(text) => {
+                    if let Ok(mut notice) = NOTICE.lock() {
+                        *notice = Some((text.clone(), std::time::Instant::now()));
+                    }
+                    set_status(text);
+                    post(WM_STATUS);
+                }
+                HostMessage::Audio(packet) => {
+                    if let (Some(player), true) = (&speakers, SOUND_ON.load(Ordering::Relaxed)) {
+                        player.push(&packet);
+                    }
+                }
+                HostMessage::Answer(_) => {}
+            }
         }
         // SAFETY: as above.
         unsafe { PostMessageW(target as HWND, WM_ENDED, 0, 0) };
@@ -151,7 +317,7 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
 }
 
 fn create_window(title_text: &str) -> Result<HWND> {
-    let class = wide("HarborViewer");
+    let class = wide("HelmViewer");
     let title = wide(title_text);
     // SAFETY: the class name and title are NUL-terminated and outlive the calls.
     unsafe {
@@ -166,7 +332,7 @@ fn create_window(title_text: &str) -> Result<HWND> {
             0,
             class.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             1280,
@@ -183,13 +349,22 @@ fn create_window(title_text: &str) -> Result<HWND> {
 
 /// Where the remote screen is drawn inside the window: scaled to fit, centred.
 fn fit(client_w: i32, client_h: i32, image_w: i32, image_h: i32) -> (i32, i32, i32, i32) {
-    if image_w <= 0 || image_h <= 0 {
+    if image_w <= 0 || image_h <= 0 || client_w <= 0 || client_h <= 0 {
         return (0, 0, 0, 0);
     }
-    let scale =
-        (f64::from(client_w) / f64::from(image_w)).min(f64::from(client_h) / f64::from(image_h));
-    let w = (f64::from(image_w) * scale) as i32;
-    let h = (f64::from(image_h) * scale) as i32;
+    let (w, h) = if image_w <= client_w && image_h <= client_h {
+        // It fits: show it at exactly 1x (or 2x, 3x...), so every remote pixel lands on
+        // whole screen pixels and nothing is smeared.
+        let times = (client_w / image_w).min(client_h / image_h).max(1);
+        (image_w * times, image_h * times)
+    } else {
+        let scale = (f64::from(client_w) / f64::from(image_w))
+            .min(f64::from(client_h) / f64::from(image_h));
+        (
+            (f64::from(image_w) * scale) as i32,
+            (f64::from(image_h) * scale) as i32,
+        )
+    };
     ((client_w - w) / 2, (client_h - h) / 2, w, h)
 }
 
@@ -218,7 +393,152 @@ unsafe fn image_area(window: HWND) -> (i32, i32, i32, i32) {
         .ok()
         .and_then(|s| s.as_ref().map(|i| (i.width as i32, i.height as i32)))
         .unwrap_or((0, 0));
-    fit(client.right, client.bottom, w, h)
+    let bar = toolbar_height(window);
+    let (left, top, width, height) = fit(client.right, (client.bottom - bar).max(0), w, h);
+    (left, top + bar, width, height)
+}
+
+/// # Safety
+/// `window` must be a valid window handle.
+unsafe fn toolbar_height(window: HWND) -> i32 {
+    if FULLSCREEN.load(Ordering::Relaxed) {
+        return 0;
+    }
+    bar_pixels(window)
+}
+
+/// # Safety
+/// `window` must be a valid window handle.
+unsafe fn bar_pixels(window: HWND) -> i32 {
+    TOOLBAR_HEIGHT * GetDpiForWindow(window).max(96) as i32 / 96
+}
+
+/// Show or hide the toolbar controls.
+fn show_toolbar(show: bool) {
+    if TOOLBAR_SHOWN.swap(show, Ordering::Relaxed) == show {
+        return;
+    }
+    if let Some((a, b, c, d)) = TOOLBAR.get() {
+        for control in [*a, *b, *c, *d, FULL_BUTTON.load(Ordering::Relaxed)] {
+            // SAFETY: child windows of the viewer.
+            unsafe { ShowWindow(control as HWND, if show { SW_SHOW } else { SW_HIDE }) };
+        }
+    }
+}
+
+/// Switch between a normal window and borderless full screen on the current monitor.
+///
+/// # Safety
+/// `window` must be the viewer window, on its own thread.
+unsafe fn toggle_fullscreen(window: HWND) {
+    let entering = !FULLSCREEN.load(Ordering::Relaxed);
+    if entering {
+        let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return;
+        }
+        FULLSCREEN.store(true, Ordering::Relaxed);
+        SetWindowLongPtrW(
+            window,
+            GWL_STYLE,
+            (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as isize,
+        );
+        let r = info.rcMonitor;
+        SetWindowPos(
+            window,
+            HWND_TOP,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            SWP_FRAMECHANGED,
+        );
+        show_toolbar(false);
+        set_status(
+            "Full screen, 1:1. Mouse to the top edge shows this bar; Ctrl+Alt+Enter leaves full screen."
+                .into(),
+        );
+    } else {
+        FULLSCREEN.store(false, Ordering::Relaxed);
+        SetWindowLongPtrW(
+            window,
+            GWL_STYLE,
+            (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN) as isize,
+        );
+        SetWindowPos(
+            window,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+        );
+        ShowWindow(window, SW_MAXIMIZE);
+        show_toolbar(true);
+    }
+    let button = FULL_BUTTON.load(Ordering::Relaxed);
+    if button != 0 {
+        let text = wide(if entering {
+            "Exit full screen"
+        } else {
+            "Full screen"
+        });
+        SetWindowTextW(button as HWND, text.as_ptr());
+    }
+    PostMessageW(window, WM_STATUS, 0, 0);
+    InvalidateRect(window, ptr::null(), 0);
+}
+
+/// Build a pointer from straight-alpha BGRA pixels. Returns the handle or 0.
+///
+/// # Safety
+/// `bgra` must hold `width * height * 4` bytes.
+unsafe fn make_cursor(width: i32, height: i32, hot_x: u32, hot_y: u32, bgra: &[u8]) -> isize {
+    let mut info: BITMAPINFO = std::mem::zeroed();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    let mut bits = ptr::null_mut();
+    let color = CreateDIBSection(
+        ptr::null_mut(),
+        &info,
+        DIB_RGB_COLORS,
+        &mut bits,
+        ptr::null_mut(),
+        0,
+    );
+    if color.is_null() || bits.is_null() {
+        return 0;
+    }
+    ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), bgra.len());
+    let mask_bits = vec![0u8; (width as usize).div_ceil(16) * 2 * height as usize];
+    let mask = CreateBitmap(width, height, 1, 1, mask_bits.as_ptr().cast());
+    let icon = ICONINFO {
+        fIcon: 0,
+        xHotspot: hot_x,
+        yHotspot: hot_y,
+        hbmMask: mask,
+        hbmColor: color,
+    };
+    let cursor = CreateIconIndirect(&icon);
+    DeleteObject(color);
+    DeleteObject(mask);
+    cursor as isize
+}
+
+/// The current remote pointer shape: (handle, hot x, hot y).
+fn current_cursor() -> Option<(isize, i32, i32)> {
+    let index = CURRENT_CURSOR.load(Ordering::Relaxed);
+    CURSORS
+        .lock()
+        .ok()
+        .and_then(|c| c.get(index).map(|(_, h, x, y)| (*h, *x, *y)))
 }
 
 /// # Safety
@@ -237,8 +557,14 @@ unsafe fn paint(window: HWND) {
         right,
         bottom,
     };
+    let bar = toolbar_height(window);
+    FillRect(
+        dc,
+        &rect(0, 0, client.right, bar),
+        GetSysColorBrush(COLOR_BTNFACE),
+    );
     for border in [
-        rect(0, 0, client.right, top),
+        rect(0, bar, client.right, top),
         rect(0, top + h, client.right, client.bottom),
         rect(0, top, left, top + h),
         rect(left + w, top, client.right, top + h),
@@ -254,7 +580,15 @@ unsafe fn paint(window: HWND) {
             info.bmiHeader.biPlanes = 1;
             info.bmiHeader.biBitCount = 32;
             info.bmiHeader.biCompression = BI_RGB;
-            SetStretchBltMode(dc, HALFTONE);
+            // Shrinking averages pixels; 1:1 and whole-number enlargement copy them exactly.
+            SetStretchBltMode(
+                dc,
+                if w < image.width as i32 {
+                    HALFTONE
+                } else {
+                    COLORONCOLOR
+                },
+            );
             let mut origin = POINT { x: 0, y: 0 };
             SetBrushOrgEx(dc, 0, 0, &mut origin);
             StretchDIBits(
@@ -274,7 +608,146 @@ unsafe fn paint(window: HWND) {
             );
         }
     }
+    // When the person at the other computer moves their pointer, show it where it is.
+    let packed = REMOTE_CURSOR.load(Ordering::Relaxed);
+    let (rx, ry, visible) = (
+        (packed >> 17) as i32 & 0xffff,
+        (packed >> 1) as i32 & 0xffff,
+        packed & 1 == 1,
+    );
+    let sent = LAST_SENT.load(Ordering::Relaxed);
+    let (sx, sy) = ((sent >> 16) as i32, (sent & 0xffff) as i32);
+    let theirs = sent == u32::MAX || (rx - sx).abs() > 600 || (ry - sy).abs() > 600;
+    if let (true, true, Some((handle, hot_x, hot_y))) = (visible, theirs, current_cursor()) {
+        let px = left + rx * w / 65535 - hot_x;
+        let py = top + ry * h / 65535 - hot_y;
+        DrawIconEx(dc, px, py, handle as _, 0, 0, 0, ptr::null_mut(), DI_NORMAL);
+    }
     EndPaint(window, &paint);
+}
+
+/// Turn the webcam on or off; returns whether it is now on.
+fn toggle_camera() -> bool {
+    let Ok(mut camera) = CAMERA.lock() else {
+        return false;
+    };
+    if camera.take().is_some() {
+        send_message(ViewerMessage::CameraOff);
+        return false;
+    }
+    let mut encoder = helm_camera::codec::FrameEncoder::new(640, 360, 50);
+    // About 0.6 Mbit/s: small pictures arrive quickly even on a slow upload.
+    encoder.set_target_bitrate(600_000, CAMERA_FPS);
+    let mut last = std::time::Instant::now() - Duration::from_secs(1);
+    let gap = Duration::from_millis(u64::from(1000 / CAMERA_FPS));
+    match helm_camera::CameraCapture::start(move |frame| {
+        if last.elapsed() >= gap {
+            last = std::time::Instant::now();
+            send_message(ViewerMessage::Camera(encoder.encode(&frame)));
+        }
+    }) {
+        Ok(capture) => {
+            *camera = Some(capture);
+            true
+        }
+        Err(error) => {
+            set_status(format!("Camera unavailable: {error}"));
+            false
+        }
+    }
+}
+
+/// Turn the microphone on or off; returns whether it is now on.
+fn toggle_mic() -> bool {
+    let Ok(mut mic) = MIC.lock() else {
+        return false;
+    };
+    if let Some(capture) = mic.as_ref() {
+        let on = capture.is_muted();
+        capture.set_muted(!on);
+        return on;
+    }
+    let echo = ECHO.lock().ok().and_then(|mut e| e.take());
+    let config = helm_audio::MicConfig {
+        bitrate: 32_000,
+        // Even, strong level whatever the microphone; the meeting app sees a normal mic.
+        processing: helm_audio::VoiceProcessing {
+            auto_gain: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    match helm_audio::MicCapture::start(config, echo, |packet| {
+        send_message(ViewerMessage::Mic(packet));
+    }) {
+        Ok(capture) => {
+            *mic = Some(capture);
+            true
+        }
+        Err(error) => {
+            set_status(format!("Microphone unavailable: {error:#}"));
+            false
+        }
+    }
+}
+
+/// # Safety
+/// `window` must be valid.
+unsafe fn over_picture(window: HWND) -> bool {
+    let mut at = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut at);
+    ScreenToClient(window, &mut at);
+    at.y >= toolbar_height(window)
+}
+
+/// # Safety
+/// Called while handling WM_CREATE.
+unsafe fn create_toolbar(window: HWND) {
+    let instance = GetModuleHandleW(ptr::null());
+    let s = |v: i32| v * GetDpiForWindow(window).max(96) as i32 / 96;
+    let face = wide("Segoe UI");
+    let font = CreateFontW(
+        -(9 * GetDpiForWindow(window).max(96) as i32 / 72),
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        5,
+        0,
+        face.as_ptr(),
+    );
+    let make = |class: &str, text: &str, style: u32, id: usize, x: i32, w: i32| {
+        let (class, text) = (wide(class), wide(text));
+        let control = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            text.as_ptr(),
+            WS_CHILD | WS_VISIBLE | style,
+            s(x),
+            s(5),
+            s(w),
+            s(24),
+            window,
+            id as _,
+            instance,
+            ptr::null(),
+        );
+        SendMessageW(control, WM_SETFONT, font as WPARAM, 1);
+        control as isize
+    };
+    let sound = make("BUTTON", "Sound: On", 0, ID_SOUND, 8, 100);
+    let mic = make("BUTTON", "Mic: Off", 0, ID_MIC, 114, 100);
+    let camera = make("BUTTON", "Camera: Off", 0, ID_CAMERA, 220, 110);
+    let full = make("BUTTON", "Full screen", 0, ID_FULLSCREEN, 336, 110);
+    FULL_BUTTON.store(full, Ordering::Relaxed);
+    let status = make("STATIC", "Connecting...", 0x200, 0, 456, 760);
+    let _ = TOOLBAR.set((sound, mic, status, camera));
 }
 
 unsafe extern "system" fn window_proc(
@@ -287,13 +760,81 @@ unsafe extern "system" fn window_proc(
     let y = i32::from((lparam >> 16) as u16 as i16);
     match message {
         WM_PAINT => paint(window),
+        // Over the picture our own pointer takes the remote pointer's shape, so there is
+        // exactly one pointer and it moves without any delay.
+        WM_SETCURSOR if (lparam & 0xffff) as u32 == 1 && over_picture(window) => {
+            match current_cursor() {
+                Some((handle, ..)) => SetCursor(handle as _),
+                None => SetCursor(LoadCursorW(ptr::null_mut(), IDC_ARROW)),
+            };
+            return 1;
+        }
+        WM_CREATE => create_toolbar(window),
+        WM_COMMAND if wparam & 0xffff == ID_SOUND => {
+            let on = !SOUND_ON.load(Ordering::Relaxed);
+            SOUND_ON.store(on, Ordering::Relaxed);
+            send_message(ViewerMessage::WantSound(on));
+            if let Some((button, ..)) = TOOLBAR.get() {
+                let text = wide(if on { "Sound: On" } else { "Sound: Off" });
+                SetWindowTextW(*button as HWND, text.as_ptr());
+            }
+            // Keys must keep going to the remote computer, not to the button.
+            SetFocus(window);
+        }
+        WM_COMMAND if wparam & 0xffff == ID_MIC => {
+            let on = toggle_mic();
+            if let Some((_, button, ..)) = TOOLBAR.get() {
+                let text = wide(if on { "Mic: On" } else { "Mic: Off" });
+                SetWindowTextW(*button as HWND, text.as_ptr());
+            }
+            PostMessageW(window, WM_STATUS, 0, 0);
+            SetFocus(window);
+        }
+        WM_COMMAND if wparam & 0xffff == ID_CAMERA => {
+            let on = toggle_camera();
+            if let Some((.., button)) = TOOLBAR.get() {
+                let text = wide(if on { "Camera: On" } else { "Camera: Off" });
+                SetWindowTextW(*button as HWND, text.as_ptr());
+            }
+            PostMessageW(window, WM_STATUS, 0, 0);
+            SetFocus(window);
+        }
+        WM_STATUS => {
+            if let (Some((_, _, status, _)), Ok(text)) = (TOOLBAR.get(), STATUS.lock()) {
+                let text = wide(&text);
+                SetWindowTextW(*status as HWND, text.as_ptr());
+            }
+        }
+        WM_CURSOR_MOVED => {
+            InvalidateRect(window, ptr::null(), 0);
+        }
         WM_ERASEBKGND => return 1,
         WM_FRAME | WM_SIZE => {
+            if message == WM_FRAME && FIRST_PICTURE.swap(false, Ordering::Relaxed) {
+                // Same size as this monitor: full screen shows it pixel for pixel.
+                let size = SCREEN
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.as_ref().map(|i| (i.width as i32, i.height as i32)));
+                let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+                let mut info: MONITORINFO = std::mem::zeroed();
+                info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                if GetMonitorInfoW(monitor, &mut info) != 0 {
+                    let r = info.rcMonitor;
+                    if size == Some((r.right - r.left, r.bottom - r.top)) {
+                        toggle_fullscreen(window);
+                    }
+                }
+            }
             InvalidateRect(window, ptr::null(), 0);
+        }
+        WM_COMMAND if wparam & 0xffff == ID_FULLSCREEN => {
+            toggle_fullscreen(window);
+            SetFocus(window);
         }
         WM_ENDED => {
             let text = wide("The session has ended.");
-            let title = wide("Harbor");
+            let title = wide("Vatt");
             MessageBoxW(
                 window,
                 text.as_ptr(),
@@ -303,6 +844,13 @@ unsafe extern "system" fn window_proc(
             DestroyWindow(window);
         }
         WM_MOUSEMOVE => {
+            if FULLSCREEN.load(Ordering::Relaxed) {
+                if y <= 2 {
+                    show_toolbar(true);
+                } else if y > bar_pixels(window) * 2 {
+                    show_toolbar(false);
+                }
+            }
             if let Some(input) = to_remote(x, y, image_area(window)) {
                 forward(input);
             }
@@ -334,6 +882,13 @@ unsafe extern "system" fn window_proc(
             });
         }
         // Includes Alt combinations; they are sent to the remote side, not handled here.
+        WM_KEYDOWN | WM_SYSKEYDOWN
+            if wparam == usize::from(VK_RETURN)
+                && GetKeyState(i32::from(VK_CONTROL)) < 0
+                && GetKeyState(i32::from(VK_MENU)) < 0 =>
+        {
+            toggle_fullscreen(window);
+        }
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
             let scan = ((lparam >> 16) & 0xff) as u16;
             if scan != 0 {
@@ -366,5 +921,15 @@ mod tests {
         );
         assert_eq!(to_remote(-50, 0, area), Some(Input::Move { x: 0, y: 0 }));
         assert_eq!(to_remote(1, 1, (0, 0, 0, 0)), None);
+    }
+
+    #[test]
+    fn pictures_that_fit_are_shown_pixel_for_pixel() {
+        // Same size: exactly 1:1, no resampling at all.
+        assert_eq!(fit(1920, 1080, 1920, 1080), (0, 0, 1920, 1080));
+        // Smaller than the window: centred at 1x, never stretched by an odd factor.
+        assert_eq!(fit(1920, 1000, 1366, 768), (277, 116, 1366, 768));
+        // Twice as large still fits: whole 2x.
+        assert_eq!(fit(3840, 2160, 1600, 900), (320, 180, 3200, 1800));
     }
 }
