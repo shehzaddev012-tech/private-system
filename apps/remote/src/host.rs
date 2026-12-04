@@ -9,7 +9,7 @@ use std::{
     net::TcpStream,
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -28,13 +28,8 @@ use harbor_link::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{
-        CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, SetBkMode, SetTextColor,
-        SetWindowRgn, HDC,
-    },
     System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
     UI::{
-        HiDpi::GetDpiForSystem,
         Input::KeyboardAndMouse::{
             RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
             INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
@@ -68,16 +63,17 @@ const BUSY_FOR_MS: u64 = 1500;
 static LAST_REMOTE_INPUT: AtomicU64 = AtomicU64::new(0);
 /// Wrong passwords in a row before a new password is generated.
 const MAX_FAILURES: u32 = 5;
-const BUTTON_ID: usize = 1;
 const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 1;
 
 static LAST_LOCAL_INPUT: AtomicU64 = AtomicU64::new(0);
-/// The session-indicator pill window, while a session runs.
-static BAR: AtomicIsize = AtomicIsize::new(0);
-/// Whether the most recent mouse button press came from the remote side.
-static LAST_PRESS_REMOTE: AtomicBool = AtomicBool::new(false);
 static SESSION_OVER: AtomicBool = AtomicBool::new(false);
+
+/// Ends the current session from outside this module: the main window's own
+/// Disconnect button, or Ctrl+Alt+F12.
+pub fn request_disconnect() {
+    SESSION_OVER.store(true, Ordering::SeqCst);
+}
 
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 
@@ -269,17 +265,19 @@ fn session_inner(
     sender: Sender,
     mut receiver: Receiver,
     stream: TcpStream,
-    peer: &str,
+    _peer: &str,
 ) -> Result<()> {
-    // No indicator, no session.
+    // No local-priority guard, no session: without it a remote click could never be
+    // overridden by the person actually sitting at this computer.
     let (ready_tx, ready_rx) = mpsc::channel();
-    let indicator_stream = stream.try_clone()?;
-    let label = format!("Connected: {peer}");
-    let indicator = thread::spawn(move || indicator(indicator_stream, ready_tx, &label));
+    let monitor = thread::spawn(move || session_monitor(ready_tx));
     if ready_rx.recv() != Ok(true) {
+        SESSION_OVER.store(true, Ordering::SeqCst);
+        let _ = monitor.join();
         channel::close(&stream);
-        let _ = indicator.join();
-        return Err(anyhow!("could not show the session indicator"));
+        return Err(anyhow!(
+            "could not watch this computer's own mouse and keyboard"
+        ));
     }
 
     post(&sender, HostMessage::Answer(true))?;
@@ -305,7 +303,7 @@ fn session_inner(
     channel::close(&stream);
     let _ = input.join();
     let _ = cursor.join();
-    let _ = indicator.join();
+    let _ = monitor.join();
     result
 }
 
@@ -751,7 +749,6 @@ fn input_loop(mut receiver: Receiver, drawn: &AtomicU64, mut media: Media) -> Re
                 send_button(button, true);
             }
             Input::Move { x, y } => {
-                avoid_bar(x, y);
                 send_mouse(
                     x.into(),
                     y.into(),
@@ -835,59 +832,8 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if !injected {
             LAST_LOCAL_INPUT.store(GetTickCount64(), Ordering::SeqCst);
         }
-        if matches!(
-            wparam as u32,
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
-        ) {
-            LAST_PRESS_REMOTE.store(injected, Ordering::SeqCst);
-        }
     }
     CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
-}
-
-/// Keep the pill away from where the remote pointer is going. The viewer cannot see
-/// the bar, so it must never sit under their clicks.
-fn avoid_bar(x: u16, y: u16) {
-    let bar = BAR.load(Ordering::SeqCst);
-    if bar == 0 {
-        return;
-    }
-    // SAFETY: plain window queries and moves; a stale handle just fails.
-    unsafe {
-        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2);
-        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2);
-        let px = left + i32::from(x) * (width - 1) / 65535;
-        let py = top + i32::from(y) * (height - 1) / 65535;
-        let mut rect = std::mem::zeroed();
-        GetWindowRect(bar as HWND, &mut rect);
-        let margin = 60;
-        let near = px >= rect.left - margin
-            && px <= rect.right + margin
-            && py >= rect.top - margin
-            && py <= rect.bottom + margin;
-        if !near {
-            return;
-        }
-        let bar_height = rect.bottom - rect.top;
-        let screen_height = GetSystemMetrics(SM_CYSCREEN);
-        // Jump to the other end of the screen.
-        let new_top = if rect.top < screen_height / 2 {
-            screen_height - bar_height - 70
-        } else {
-            6
-        };
-        SetWindowPos(
-            bar as HWND,
-            HWND_TOPMOST,
-            rect.left,
-            new_top,
-            0,
-            0,
-            SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-    }
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -900,113 +846,34 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
 }
 
-/// A quiet dark slate, as 0x00BBGGRR: noticeable without being alarming.
-const BAR_BG: u32 = 0x0028_2420;
-/// The small "live" dot, a clear red so it still reads as "something is active".
-const BAR_DOT: u32 = 0x0033_43E5;
-static BAR_BRUSH: AtomicIsize = AtomicIsize::new(0);
-/// The dot control, so its text can be coloured differently from the label next to it.
-static BAR_DOT_STATIC: AtomicIsize = AtomicIsize::new(0);
-
-unsafe extern "system" fn indicator_proc(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    match message {
-        WM_COMMAND if wparam & 0xffff == BUTTON_ID => {
-            // Only the person at this computer can press it.
-            if !LAST_PRESS_REMOTE.load(Ordering::SeqCst) {
-                SESSION_OVER.store(true, Ordering::SeqCst);
-            }
-            0
-        }
-        WM_CLOSE | WM_HOTKEY => {
-            SESSION_OVER.store(true, Ordering::SeqCst);
-            0
-        }
-        // Dragging anywhere except the button moves the bar.
-        WM_NCHITTEST => {
-            let hit = DefWindowProcW(window, message, wparam, lparam);
-            if hit == HTCLIENT as LRESULT {
-                HTCAPTION as LRESULT
-            } else {
-                hit
-            }
-        }
-        WM_CTLCOLORSTATIC => {
-            let is_dot = lparam == BAR_DOT_STATIC.load(Ordering::SeqCst);
-            SetTextColor(wparam as HDC, if is_dot { BAR_DOT } else { 0x00FF_FFFF });
-            SetBkMode(wparam as HDC, 1); // TRANSPARENT
-            BAR_BRUSH.load(Ordering::SeqCst) as LRESULT
-        }
-        WM_TIMER => {
-            if SESSION_OVER.load(Ordering::SeqCst) {
-                DestroyWindow(window);
-            } else {
-                // Keep the bar on screen and on top.
-                SetWindowPos(
-                    window,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-            0
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            0
-        }
-        _ => DefWindowProcW(window, message, wparam, lparam),
-    }
-}
-
-/// A small floating "session active" control, with a Disconnect button. It is for the
-/// person at this computer, so it is left out of the picture sent to the viewer. It stays
-/// out of the way near a screen corner (see [`avoid_bar`]) and can be dragged anywhere.
-/// Runs until the session is over, then closes the connection (which also stops the
-/// capture and input threads).
-fn indicator(stream: TcpStream, ready: mpsc::Sender<bool>, who: &str) {
-    let class = wide("HelmIndicator");
-    let title = wide(&format!("Vatt: remote session ACTIVE - {who}"));
-    let dot_text = wide("\u{25CF}");
-    let label_text = wide("Connected");
-    let label = wide("Disconnect");
-    let button = wide("BUTTON");
-    let static_class = wide("STATIC");
-    let face = wide("Segoe UI");
-    // SAFETY: strings outlive the windows; hooks and GDI objects are released on this thread.
+/// Watches this computer's own mouse and keyboard so remote input can be overridden the
+/// moment a local person touches either one, and listens for Ctrl+Alt+F12 as a way to end
+/// the session without touching the main window. It has no window of its own: the main
+/// window is the visible part of this session (see [`crate::ui`]), and its own
+/// "A remote session is active" status, shown there as soon as a session starts, is the
+/// identifiable indicator; the Disconnect control there is how it is ended by hand.
+fn session_monitor(ready: mpsc::Sender<bool>) {
+    let class = wide("HelmSessionMonitor");
+    // SAFETY: the class name outlives the window; the hooks are removed before this
+    // function returns.
     unsafe {
-        let dpi = GetDpiForSystem().max(96) as i32;
-        let s = |v: i32| v * dpi / 96;
         let instance = GetModuleHandleW(ptr::null());
-        if BAR_BRUSH.load(Ordering::SeqCst) == 0 {
-            BAR_BRUSH.store(CreateSolidBrush(BAR_BG) as isize, Ordering::SeqCst);
-        }
         let mut definition: WNDCLASSW = std::mem::zeroed();
-        definition.lpfnWndProc = Some(indicator_proc);
+        definition.lpfnWndProc = Some(monitor_proc);
         definition.hInstance = instance;
         definition.lpszClassName = class.as_ptr();
-        definition.hbrBackground = BAR_BRUSH.load(Ordering::SeqCst) as _;
-        definition.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         RegisterClassW(&definition);
-        // A small pill in a top corner, not a bar across the screen.
-        let (width, height, margin) = (s(220), s(40), s(16));
+        // HWND_MESSAGE: never shown, never shows up in a screen share or Alt+Tab.
         let window = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            0,
             class.as_ptr(),
-            title.as_ptr(),
-            WS_POPUP | WS_VISIBLE,
-            GetSystemMetrics(SM_CXSCREEN) - width - margin,
-            margin,
-            width,
-            height,
-            ptr::null_mut(),
+            ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
             ptr::null_mut(),
             instance,
             ptr::null(),
@@ -1015,81 +882,7 @@ fn indicator(stream: TcpStream, ready: mpsc::Sender<bool>, who: &str) {
             let _ = ready.send(false);
             return;
         }
-        // Capsule shape: fully rounded ends.
-        SetWindowRgn(
-            window,
-            CreateRoundRectRgn(0, 0, width, height, height, height),
-            1,
-        );
-        // 0x11 hides it from screen capture (Windows 10 2004+); 0x01 shows a black box instead.
-        if SetWindowDisplayAffinity(window, 0x11) == 0 {
-            SetWindowDisplayAffinity(window, 0x01);
-        }
-        let font = CreateFontW(
-            -(9 * dpi / 72),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            face.as_ptr(),
-        );
-        let dot = CreateWindowExW(
-            0,
-            static_class.as_ptr(),
-            dot_text.as_ptr(),
-            WS_CHILD | WS_VISIBLE | 0x200, // SS_CENTERIMAGE
-            s(16),
-            0,
-            s(18),
-            height,
-            window,
-            ptr::null_mut(),
-            instance,
-            ptr::null(),
-        );
-        BAR_DOT_STATIC.store(dot as isize, Ordering::SeqCst);
-        let name = CreateWindowExW(
-            0,
-            static_class.as_ptr(),
-            label_text.as_ptr(),
-            WS_CHILD | WS_VISIBLE | 0x200, // SS_CENTERIMAGE
-            s(36),
-            0,
-            s(84),
-            height,
-            window,
-            ptr::null_mut(),
-            instance,
-            ptr::null(),
-        );
-        let disconnect = CreateWindowExW(
-            0,
-            button.as_ptr(),
-            label.as_ptr(),
-            WS_CHILD | WS_VISIBLE,
-            s(124),
-            s(6),
-            s(86),
-            s(28),
-            window,
-            BUTTON_ID as _,
-            instance,
-            ptr::null(),
-        );
-        SendMessageW(dot, WM_SETFONT, font as WPARAM, 1);
-        SendMessageW(name, WM_SETFONT, font as WPARAM, 1);
-        SendMessageW(disconnect, WM_SETFONT, font as WPARAM, 1);
         SetTimer(window, TIMER_ID, 200, None);
-        BAR.store(window as isize, Ordering::SeqCst);
-        // If the shortcut is taken, the Disconnect button still works.
         RegisterHotKey(window, HOTKEY_ID, MOD_CONTROL | MOD_ALT, u32::from(VK_F12));
         let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0);
         let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0);
@@ -1104,7 +897,6 @@ fn indicator(stream: TcpStream, ready: mpsc::Sender<bool>, who: &str) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        BAR.store(0, Ordering::SeqCst);
         UnregisterHotKey(window, HOTKEY_ID);
         if !mouse.is_null() {
             UnhookWindowsHookEx(mouse);
@@ -1112,124 +904,71 @@ fn indicator(stream: TcpStream, ready: mpsc::Sender<bool>, who: &str) {
         if !keyboard.is_null() {
             UnhookWindowsHookEx(keyboard);
         }
-        DeleteObject(font as _);
     }
-    channel::close(&stream);
+}
+
+unsafe extern "system" fn monitor_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_HOTKEY => {
+            SESSION_OVER.store(true, Ordering::SeqCst);
+            0
+        }
+        WM_TIMER => {
+            if SESSION_OVER.load(Ordering::SeqCst) {
+                DestroyWindow(window);
+            }
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(window, message, wparam, lparam),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
-
     use super::*;
 
-    fn lit_fraction(image: &screen::Image) -> f64 {
-        let (mut lit, mut total) = (0u32, 0u32);
-        for y in (0..image.height).step_by(16) {
-            for x in (0..image.width).step_by(16) {
-                let at = (y * image.width + x) * 4;
-                total += 1;
-                if u32::from(image.pixels[at])
-                    + u32::from(image.pixels[at + 1])
-                    + u32::from(image.pixels[at + 2])
-                    > 15
-                {
-                    lit += 1;
-                }
-            }
-        }
-        f64::from(lit) / f64::from(total)
-    }
-
-    /// The indicator pill must be visible on this screen but absent from what the viewer receives.
+    /// Starts cleanly, and can be ended either by the hotkey or by someone else setting
+    /// `SESSION_OVER` (the main window's own Disconnect control does the latter).
     #[test]
-    fn indicator_is_shown_locally_but_not_in_the_shared_picture() {
-        if screen::capture(false).is_err() {
-            eprintln!("screen not capturable here");
-            return;
-        }
-        let before = lit_fraction(&screen::capture(false).unwrap());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    fn session_monitor_starts_and_stops() {
         SESSION_OVER.store(false, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        let bar = thread::spawn(move || indicator(stream, tx, "test"));
-        assert_eq!(rx.recv(), Ok(true));
-        thread::sleep(Duration::from_millis(700));
+        let monitor = thread::spawn(move || session_monitor(tx));
+        assert_eq!(rx.recv(), Ok(true), "the hooks must install");
 
-        // SAFETY: plain window queries on a window we just created.
-        let (x, y) = unsafe {
-            let class = wide("HelmIndicator");
-            let window = FindWindowW(class.as_ptr(), ptr::null());
-            assert!(!window.is_null(), "indicator window must exist");
-            assert!(IsWindowVisible(window) != 0, "indicator must be visible");
-            let mut bar = std::mem::zeroed();
-            GetWindowRect(window, &mut bar);
-            // A point on the label (left part of the bar) must drag the window.
-            let point = ((bar.top + 10) << 16) | ((bar.left + 10) & 0xffff);
-            let hit = SendMessageW(window, WM_NCHITTEST, 0, point as LPARAM);
-            assert_eq!(hit, HTCAPTION as LRESULT, "the bar must be draggable");
-
-            // A press that came from the viewer must not disconnect; a local one must.
-            let button = FindWindowExW(
-                window,
-                ptr::null_mut(),
-                wide("BUTTON").as_ptr(),
-                ptr::null(),
-            );
-            assert!(!button.is_null());
-            LAST_PRESS_REMOTE.store(true, Ordering::SeqCst);
-            SendMessageW(button, 0x00F5, 0, 0); // BM_CLICK
-            assert!(
-                !SESSION_OVER.load(Ordering::SeqCst),
-                "a remote click disconnected"
-            );
-
-            // The remote pointer coming near the bar moves the bar away.
-            let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-            let nx = ((bar.left + 20 - vx) as i64 * 65535 / i64::from(vw - 1)) as u16;
-            let ny = ((bar.top + 10 - vy) as i64 * 65535 / i64::from(vh - 1)) as u16;
-            avoid_bar(nx, ny);
-            let mut moved = std::mem::zeroed();
-            GetWindowRect(window, &mut moved);
-            assert_ne!(
-                moved.top, bar.top,
-                "the bar must move away from the remote pointer"
-            );
-
-            LAST_PRESS_REMOTE.store(false, Ordering::SeqCst);
-            SendMessageW(button, 0x00F5, 0, 0);
-            assert!(
-                SESSION_OVER.load(Ordering::SeqCst),
-                "a local click must disconnect"
-            );
-            SESSION_OVER.store(false, Ordering::SeqCst);
-            let mut rect = std::mem::zeroed();
-            GetWindowRect(window, &mut rect);
-            // Dead centre of the pill: inside the solid fill regardless of the rounded ends.
-            (
-                (rect.left + rect.right) / 2 - GetSystemMetrics(SM_XVIRTUALSCREEN),
-                (rect.top + rect.bottom) / 2 - GetSystemMetrics(SM_YVIRTUALSCREEN),
-            )
+        // SAFETY: a message-only window search for the one this test just created.
+        let window = unsafe {
+            let class = wide("HelmSessionMonitor");
+            let mut window = ptr::null_mut();
+            for _ in 0..50 {
+                window = FindWindowExW(HWND_MESSAGE, ptr::null_mut(), class.as_ptr(), ptr::null());
+                if !window.is_null() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            window
         };
-        let shared = screen::capture(false).unwrap();
-        let during = lit_fraction(&shared);
-        eprintln!("lit before {before:.2}, with bar {during:.2}");
-        let at = (y as usize * shared.width + x as usize) * 4;
-        let (b, g, r) = (
-            shared.pixels[at],
-            shared.pixels[at + 1],
-            shared.pixels[at + 2],
-        );
-        let is_bar = b.abs_diff(0x20) < 10 && g.abs_diff(0x24) < 10 && r.abs_diff(0x28) < 10;
-        SESSION_OVER.store(true, Ordering::SeqCst);
-        bar.join().unwrap();
         assert!(
-            !is_bar,
-            "the bar leaked into the shared picture ({r},{g},{b})"
+            !window.is_null(),
+            "the monitor's message-only window must exist"
         );
+
+        // SAFETY: a plain message send to our own window.
+        unsafe { SendMessageW(window, WM_HOTKEY, HOTKEY_ID as usize, 0) };
+        assert!(
+            SESSION_OVER.load(Ordering::SeqCst),
+            "Ctrl+Alt+F12 must end the session"
+        );
+        monitor.join().unwrap();
     }
 }
