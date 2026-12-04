@@ -121,6 +121,29 @@ pub fn set_one_time_password(on: bool) -> Result<()> {
     set_flag("one_time_password", on)
 }
 
+/// A remembered peer (ID + password), so "Connect" can be clicked again without retyping.
+/// The other computer still has to approve the connection as usual: this only fills the form.
+pub fn remembered_peer() -> Option<(String, String)> {
+    let bytes = keys().load("remembered_peer").ok()??;
+    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    let (id, password) = text.split_once('\n')?;
+    Some((id.to_string(), password.to_string()))
+}
+
+/// Remember a peer's ID and password for next time.
+pub fn remember_peer(id: &str, password: &str) -> Result<()> {
+    keys()
+        .store("remembered_peer", format!("{id}\n{password}").as_bytes())
+        .context("cannot remember this peer")
+}
+
+/// Forget the remembered peer.
+pub fn forget_peer() -> Result<()> {
+    keys()
+        .remove("remembered_peer")
+        .context("cannot forget this peer")
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Vatt";
 

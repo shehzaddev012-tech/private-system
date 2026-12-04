@@ -31,10 +31,16 @@ New-Item -ItemType Directory "$stage\vatt.trademint.online\download", "$stage\re
 Copy-Item "websites\vatt\out\*" "$stage\vatt.trademint.online" -Recurse -Force
 Copy-Item "websites\reborn\out\*" "$stage\reborn.trademint.online" -Recurse -Force
 Copy-Item $exe "$stage\vatt.trademint.online\download\vatt.exe"
-tar -C $stage -czf "$stage.tgz" .
+# The full path avoids Git Bash's own tar (on PATH in this shell), which misreads a
+# "C:\..." destination as a "host:path" remote-tar target and tries to ssh to a host named "C".
+$winTar = Join-Path $env:WINDIR "System32\tar.exe"
+& $winTar -C $stage -czf "$stage.tgz" .
+if ($LASTEXITCODE -ne 0) { throw "tar failed to package the sites for upload" }
 
 $opts = @("-i", $Key, "-o", "BatchMode=yes")
 scp @opts "$stage.tgz" "${Server}:/opt/helm-web/sites.tgz"
+if ($LASTEXITCODE -ne 0) { throw "scp failed to upload the sites" }
 # Unpack beside the live sites, then swap, so visitors never see a half-copied site.
 ssh @opts $Server "cd /opt/helm-web && rm -rf sites.new && mkdir sites.new && tar -xzf sites.tgz -C sites.new && rm sites.tgz && chmod -R a+rX sites.new && rm -rf sites.old && mv sites sites.old && mv sites.new sites && docker compose restart helm-web && sha256sum sites/vatt.trademint.online/download/vatt.exe"
+if ($LASTEXITCODE -ne 0) { throw "the server-side unpack/restart failed" }
 "Published. Local SHA-256: $hash"
