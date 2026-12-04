@@ -50,7 +50,6 @@ const ID_HUB: usize = 120;
 const ID_SAVE_HUB: usize = 121;
 const ID_AUTOSTART: usize = 130;
 const ID_CAMERA: usize = 140;
-const ID_DISCONNECT_NOW: usize = 142;
 const ID_SHOW_PW: usize = 141;
 const EM_SETPASSWORDCHAR: u32 = 0xCC;
 /// Segoe MDL2 Assets glyphs: an eye, and a crossed-out eye.
@@ -100,7 +99,7 @@ enum ButtonKind {
 fn button_kind(id: usize) -> Option<ButtonKind> {
     match id {
         ID_CONNECT => Some(ButtonKind::Primary),
-        ID_COPY_ID | ID_COPY_PW | ID_NEW_PW | ID_SAVE_HUB | ID_CAMERA | ID_DISCONNECT_NOW => {
+        ID_COPY_ID | ID_COPY_PW | ID_NEW_PW | ID_SAVE_HUB | ID_CAMERA => {
             Some(ButtonKind::Secondary)
         }
         _ => None,
@@ -122,7 +121,6 @@ struct Ui {
     unattended: isize,
     one_time: isize,
     camera: isize,
-    disconnect_now: isize,
     labels: Vec<isize>,
     /// Section titles, painted on the window's own grey background, not a card.
     headers: Vec<isize>,
@@ -416,16 +414,7 @@ unsafe fn build(
         (280, 123, 94, 32),
         normal,
     );
-    let status = m.make("STATIC", "", 0, 0, 0, (28, 164, 240, 52), small);
-    let disconnect_now = m.make(
-        "BUTTON",
-        "Disconnect now",
-        tab | BS_OWNERDRAW,
-        0,
-        ID_DISCONNECT_NOW,
-        (278, 170, 96, 32),
-        normal,
-    );
+    let status = m.make("STATIC", "", 0, 0, 0, (28, 164, 346, 52), small);
     let autostart = m.make(
         "BUTTON",
         "Start Vatt when Windows starts",
@@ -566,7 +555,6 @@ unsafe fn build(
         unattended,
         one_time,
         camera,
-        disconnect_now,
         labels,
         headers,
     }
@@ -624,13 +612,6 @@ fn refresh() {
     unsafe { EnableWindow(ui.camera as HWND, i32::from(camera_enabled)) };
     set_check(ui.unattended, view.unattended);
     set_check(ui.one_time, view.one_time_password);
-    // SAFETY: a live child window.
-    unsafe {
-        ShowWindow(
-            ui.disconnect_now as HWND,
-            if view.in_session { SW_SHOW } else { SW_HIDE },
-        );
-    }
     // SAFETY: valid child windows of the main window.
     unsafe {
         EnableWindow(ui.connect as HWND, i32::from(!view.viewer_running));
@@ -816,7 +797,6 @@ unsafe fn on_command(window: HWND, id: usize) {
                 }),
             }
         }
-        ID_DISCONNECT_NOW => crate::host::request_disconnect(),
         ID_ONE_TIME => {
             let want = is_checked(ui.one_time);
             match store::set_one_time_password(want) {
