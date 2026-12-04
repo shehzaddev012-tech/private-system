@@ -111,6 +111,16 @@ pub fn set_unattended(on: bool) -> Result<()> {
     set_flag("unattended", on)
 }
 
+/// Replace the access password automatically after each session ends. Off by default.
+pub fn one_time_password() -> bool {
+    flag("one_time_password")
+}
+
+/// Turn the one-time password behaviour on or off.
+pub fn set_one_time_password(on: bool) -> Result<()> {
+    set_flag("one_time_password", on)
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Vatt";
 

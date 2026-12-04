@@ -11,6 +11,7 @@ use std::{
 };
 
 use harbor_link::{password, proto};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED};
 use windows_sys::Win32::{
     Foundation::{
         GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT,
@@ -57,6 +58,7 @@ const EYE_OFF: &str = "\u{ED1A}";
 /// The dot Windows shows in password boxes.
 const PASSWORD_DOT: usize = 0x25CF;
 const ID_UNATTENDED: usize = 131;
+const ID_ONE_TIME: usize = 132;
 const BM_GETCHECK: u32 = 0xF0;
 const BM_SETCHECK: u32 = 0xF1;
 const BS_AUTOCHECKBOX: u32 = 3;
@@ -66,19 +68,43 @@ const WM_TRAY: u32 = WM_APP + 20;
 const EM_SETLIMITTEXT: u32 = 0xC5;
 
 // Window and control style bits that windows-sys types differently per module.
-const BS_DEFPUSHBUTTON: u32 = 1;
-const BS_GROUPBOX: u32 = 7;
+const BS_OWNERDRAW: u32 = 0x0000_000B;
 const ES_AUTOHSCROLL: u32 = 0x80;
 const ES_PASSWORD: u32 = 0x20;
 const SS_CENTERIMAGE: u32 = 0x200;
 const WS_TABSTOP_BIT: u32 = 0x1_0000;
 const WS_EX_CLIENTEDGE_BIT: u32 = 0x200;
 
-const BLUE: u32 = 0x00E8_7315; // RGB(21,115,232) as 0x00BBGGRR
+const ACCENT: u32 = 0x00ED_6F2F; // RGB(47,111,237) as 0x00BBGGRR: the app's accent blue
+const ACCENT_PRESSED: u32 = 0x00C8_5420; // a darker accent for the pressed state
+const ACCENT_TINT: u32 = 0x00FB_EFE3; // a very light wash of the accent, for hover/press fills
 const GREEN: u32 = 0x0032_7D2E;
 const RED: u32 = 0x002F_2FC6;
 const GREY: u32 = 0x0060_6060;
 const DARK: u32 = 0x0020_2020;
+/// The soft grey the window itself is painted, behind the white cards.
+const WINDOW_BG: u32 = 0x00F3_F3F3;
+const CARD_BORDER: u32 = 0x00E3_E3E3;
+static WINDOW_BG_BRUSH: OnceLock<isize> = OnceLock::new();
+
+/// Which look an owner-drawn button gets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonKind {
+    /// Solid accent fill, white text: the one main action on the panel.
+    Primary,
+    /// White fill, accent outline and text: everything else that still needs a hand.
+    Secondary,
+}
+
+fn button_kind(id: usize) -> Option<ButtonKind> {
+    match id {
+        ID_CONNECT => Some(ButtonKind::Primary),
+        ID_COPY_ID | ID_COPY_PW | ID_NEW_PW | ID_SAVE_HUB | ID_CAMERA => {
+            Some(ButtonKind::Secondary)
+        }
+        _ => None,
+    }
+}
 
 struct Ui {
     shared: Arc<Shared>,
@@ -93,8 +119,11 @@ struct Ui {
     hub: isize,
     autostart: isize,
     unattended: isize,
+    one_time: isize,
     camera: isize,
     labels: Vec<isize>,
+    /// Section titles, painted on the window's own grey background, not a card.
+    headers: Vec<isize>,
 }
 
 static UI: OnceLock<Ui> = OnceLock::new();
@@ -146,22 +175,25 @@ pub fn run() -> i32 {
         store::hub(),
         store::unattended(),
         store::autostart(),
+        store::one_time_password(),
     ));
 
     // SAFETY: standard window creation on this thread; every string outlives its call.
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
         let class = wide("HelmMain");
+        let bg_brush = *WINDOW_BG_BRUSH.get_or_init(|| CreateSolidBrush(WINDOW_BG) as isize);
         let mut definition: WNDCLASSW = std::mem::zeroed();
         definition.lpfnWndProc = Some(window_proc);
         definition.hInstance = instance;
         definition.lpszClassName = class.as_ptr();
-        definition.hbrBackground = 6 as _; // COLOR_WINDOW + 1
+        definition.hbrBackground = bg_brush as _;
         definition.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         definition.hIcon = LoadIconW(instance, 1 as _);
         RegisterClassW(&definition);
 
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        // Clipped so our card backgrounds never paint over a child control.
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
         let title = wide("Vatt Remote Desktop");
         let window = CreateWindowExW(
             0,
@@ -325,15 +357,16 @@ unsafe fn build(
     let mut labels = Vec::new();
 
     // Left: share this computer.
-    m.make(
-        "BUTTON",
+    let mut headers = Vec::new();
+    headers.push(m.make(
+        "STATIC",
         "Allow remote access to this computer",
-        BS_GROUPBOX,
         0,
         0,
-        (12, 8, 378, 326),
+        0,
+        (14, 8, 376, 20),
         bold,
-    );
+    ));
     labels.push(m.make("STATIC", "Your ID", 0, 0, 0, (28, 32, 200, 16), small));
     let id_value = m.make(
         "STATIC",
@@ -347,7 +380,7 @@ unsafe fn build(
     m.make(
         "BUTTON",
         "Copy",
-        tab,
+        tab | BS_OWNERDRAW,
         0,
         ID_COPY_ID,
         (280, 54, 94, 32),
@@ -357,7 +390,7 @@ unsafe fn build(
     m.make(
         "BUTTON",
         "New password",
-        tab,
+        tab | BS_OWNERDRAW,
         0,
         ID_NEW_PW,
         (254, 96, 120, 24),
@@ -375,7 +408,7 @@ unsafe fn build(
     m.make(
         "BUTTON",
         "Copy",
-        tab,
+        tab | BS_OWNERDRAW,
         0,
         ID_COPY_PW,
         (280, 123, 94, 32),
@@ -400,26 +433,35 @@ unsafe fn build(
         (28, 248, 346, 22),
         normal,
     );
+    let one_time = m.make(
+        "BUTTON",
+        "One-time password (changes after each use)",
+        BS_AUTOCHECKBOX | tab,
+        0,
+        ID_ONE_TIME,
+        (28, 272, 346, 22),
+        normal,
+    );
     labels.push(m.make(
         "STATIC",
-        "Off by default. When on, anyone with your ID and password can connect without you clicking Yes. The red session bar is always shown.",
+        "A small \u{201C}Connected\u{201D} control with a Disconnect button always shows while someone is connected.",
         0,
         0,
         0,
-        (28, 274, 346, 50),
+        (28, 298, 346, 32),
         small,
     ));
 
     // Right: control another computer.
-    m.make(
-        "BUTTON",
+    headers.push(m.make(
+        "STATIC",
         "Control a remote computer",
-        BS_GROUPBOX,
         0,
         0,
-        (398, 8, 370, 326),
+        0,
+        (400, 8, 368, 20),
         bold,
-    );
+    ));
     labels.push(m.make("STATIC", "Remote ID", 0, 0, 0, (414, 32, 200, 16), small));
     let remote_id = m.make(
         "EDIT",
@@ -446,7 +488,7 @@ unsafe fn build(
     let connect = m.make(
         "BUTTON",
         "Connect",
-        BS_DEFPUSHBUTTON | tab,
+        BS_OWNERDRAW | tab,
         0,
         ID_CONNECT,
         (414, 152, 140, 36),
@@ -477,7 +519,7 @@ unsafe fn build(
     m.make(
         "BUTTON",
         "Save",
-        tab,
+        tab | BS_OWNERDRAW,
         0,
         ID_SAVE_HUB,
         (476, 343, 90, 30),
@@ -487,7 +529,7 @@ unsafe fn build(
     let camera = m.make(
         "BUTTON",
         "Install Vatt Camera",
-        tab,
+        tab | BS_OWNERDRAW,
         0,
         ID_CAMERA,
         (576, 343, 192, 30),
@@ -511,8 +553,10 @@ unsafe fn build(
         hub,
         autostart,
         unattended,
+        one_time,
         camera,
         labels,
+        headers,
     }
 }
 
@@ -567,6 +611,7 @@ fn refresh() {
     // SAFETY: a live child window.
     unsafe { EnableWindow(ui.camera as HWND, i32::from(camera_enabled)) };
     set_check(ui.unattended, view.unattended);
+    set_check(ui.one_time, view.one_time_password);
     // SAFETY: valid child windows of the main window.
     unsafe {
         EnableWindow(ui.connect as HWND, i32::from(!view.viewer_running));
@@ -730,7 +775,7 @@ unsafe fn on_command(window: HWND, id: usize) {
             if want {
                 let text = wide(
                     "Anyone who has your ID and password will be able to see and control this computer without you clicking Yes.\n\n\
-                     A red bar with a Disconnect button is always shown while someone is connected.\n\nTurn this on?",
+                     A small \u{201C}Connected\u{201D} control with a Disconnect button always shows while someone is connected.\n\nTurn this on?",
                 );
                 let title = wide("Vatt: allow connections without asking");
                 let answer = MessageBoxW(
@@ -748,6 +793,16 @@ unsafe fn on_command(window: HWND, id: usize) {
                 Ok(()) => ui.shared.update(|v| v.unattended = want),
                 Err(error) => ui.shared.update(|v| {
                     v.unattended = !want;
+                    v.notice = format!("{error:#}");
+                }),
+            }
+        }
+        ID_ONE_TIME => {
+            let want = is_checked(ui.one_time);
+            match store::set_one_time_password(want) {
+                Ok(()) => ui.shared.update(|v| v.one_time_password = want),
+                Err(error) => ui.shared.update(|v| {
+                    v.one_time_password = !want;
                     v.notice = format!("{error:#}");
                 }),
             }
@@ -860,9 +915,18 @@ unsafe fn tray_menu(window: HWND) {
 unsafe fn colour(device: HDC, control: HWND) -> LRESULT {
     let control = control as isize;
     let ui = UI.get();
+    // Section headers sit directly on the window's grey background, not a white card.
+    if let Some(ui) = ui {
+        if ui.headers.contains(&control) {
+            SetTextColor(device, DARK);
+            SetBkMode(device, 1); // TRANSPARENT
+            return *WINDOW_BG_BRUSH.get_or_init(|| CreateSolidBrush(WINDOW_BG) as isize)
+                as LRESULT;
+        }
+    }
     let colour = match ui {
         None => DARK,
-        Some(ui) if control == ui.id_value => BLUE,
+        Some(ui) if control == ui.id_value => ACCENT,
         Some(ui) if control == ui.pw_value => DARK,
         Some(ui) if control == ui.status => match ui.shared.snapshot().link {
             Link::Online => GREEN,
@@ -884,6 +948,95 @@ unsafe fn colour(device: HDC, control: HWND) -> LRESULT {
     GetStockObject(WHITE_BRUSH) as LRESULT
 }
 
+/// Paints the flat accent-style buttons (`BS_OWNERDRAW`): a filled or outlined rounded
+/// rectangle plus centred text, instead of the default beveled Win32 button.
+///
+/// # Safety
+/// `dis` must point at a valid `DRAWITEMSTRUCT` for a button this window owns.
+unsafe fn draw_button(dis: &DRAWITEMSTRUCT) {
+    let Some(kind) = button_kind(dis.CtlID as usize) else {
+        return;
+    };
+    let hdc = dis.hDC;
+    let rect = dis.rcItem;
+    let disabled = dis.itemState & ODS_DISABLED != 0;
+    let pressed = dis.itemState & ODS_SELECTED != 0;
+    let focused = dis.itemState & ODS_FOCUS != 0;
+
+    let (fill, border, text_colour) = if disabled {
+        (WINDOW_BG, 0x00D0_D0D0, 0x00A0_A0A0)
+    } else {
+        match (kind, pressed) {
+            (ButtonKind::Primary, false) => (ACCENT, ACCENT, 0x00FF_FFFF),
+            (ButtonKind::Primary, true) => (ACCENT_PRESSED, ACCENT_PRESSED, 0x00FF_FFFF),
+            (ButtonKind::Secondary, false) => (0x00FF_FFFF, ACCENT, ACCENT),
+            (ButtonKind::Secondary, true) => (ACCENT_TINT, ACCENT, ACCENT),
+        }
+    };
+
+    let brush = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let old_brush = SelectObject(hdc, brush as _);
+    let old_pen = SelectObject(hdc, pen as _);
+    RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 8, 8);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(brush as _);
+    DeleteObject(pen as _);
+
+    SetBkMode(hdc, 1); // TRANSPARENT
+    SetTextColor(hdc, text_colour);
+    let mut text = [0u16; 64];
+    let len = GetWindowTextW(dis.hwndItem, text.as_mut_ptr(), text.len() as i32);
+    let mut text_rect = rect;
+    DrawTextW(
+        hdc,
+        text.as_ptr(),
+        len,
+        &mut text_rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    if focused && !disabled {
+        let focus_pen = CreatePen(PS_SOLID, 1, border);
+        let old_pen = SelectObject(hdc, focus_pen as _);
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        RoundRect(
+            hdc,
+            rect.left + 3,
+            rect.top + 3,
+            rect.right - 3,
+            rect.bottom - 3,
+            6,
+            6,
+        );
+        SelectObject(hdc, old_pen);
+        SelectObject(hdc, old_brush);
+        DeleteObject(focus_pen as _);
+    }
+}
+
+/// Paints the two rounded white "cards" the left and right sections sit on, over the
+/// window's grey background.
+///
+/// # Safety
+/// `window` must be valid; `hdc` must be the device context from `BeginPaint(window, ..)`.
+unsafe fn paint_cards(window: HWND, hdc: HDC) {
+    let dpi = GetDpiForWindow(window).max(96) as i32;
+    let at = |v: i32| v * dpi / 96;
+    let brush = CreateSolidBrush(0x00FF_FFFF);
+    let pen = CreatePen(PS_SOLID, 1, CARD_BORDER);
+    let old_brush = SelectObject(hdc, brush as _);
+    let old_pen = SelectObject(hdc, pen as _);
+    for &(x, y, w, h) in &[(12, 30, 378, 304), (398, 30, 370, 304)] {
+        RoundRect(hdc, at(x), at(y), at(x + w), at(y + h), at(10), at(10));
+    }
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(brush as _);
+    DeleteObject(pen as _);
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -891,6 +1044,23 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        WM_DRAWITEM => {
+            draw_button(&*(lparam as *const DRAWITEMSTRUCT));
+            1
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(window, &mut ps);
+            paint_cards(window, hdc);
+            EndPaint(window, &ps);
+            0
+        }
+        // Minimizing hides to the tray, the same as closing: there is no point in a
+        // minimized taskbar entry for an app meant to run quietly in the background.
+        WM_SIZE if wparam as u32 == SIZE_MINIMIZED => {
+            ShowWindow(window, SW_HIDE);
+            0
+        }
         WM_COMMAND => {
             // Only button clicks; edit-control notifications also arrive here.
             if (wparam >> 16) as u32 == 0 || (wparam >> 16) as u32 == 1 {
