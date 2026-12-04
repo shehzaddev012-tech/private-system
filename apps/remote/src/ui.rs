@@ -51,6 +51,7 @@ const ID_SAVE_HUB: usize = 121;
 const ID_AUTOSTART: usize = 130;
 const ID_CAMERA: usize = 140;
 const ID_DISCONNECT_NOW: usize = 142;
+const ID_REMEMBER_PEER: usize = 143;
 /// Whether a session was active the last time `WM_REFRESH` ran (edge-detects session start).
 static WAS_IN_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const ID_SHOW_PW: usize = 141;
@@ -119,6 +120,7 @@ struct Ui {
     remote_pw: isize,
     show_pw: isize,
     connect: isize,
+    remember_peer: isize,
     hub: isize,
     autostart: isize,
     unattended: isize,
@@ -507,6 +509,15 @@ unsafe fn build(
         (414, 152, 140, 36),
         bold,
     );
+    let remember_peer = m.make(
+        "BUTTON",
+        "Remember this ID && password",
+        BS_AUTOCHECKBOX | tab,
+        0,
+        ID_REMEMBER_PEER,
+        (562, 160, 190, 22),
+        small,
+    );
     let viewer_status = m.make("STATIC", "", 0, 0, 0, (414, 200, 338, 66), small);
     labels.push(m.make(
         "STATIC",
@@ -552,6 +563,11 @@ unsafe fn build(
     SendMessageW(remote_id as HWND, EM_SETLIMITTEXT, 15, 0);
     SendMessageW(remote_pw as HWND, EM_SETLIMITTEXT, 20, 0);
     set_text(hub, &shared.snapshot().hub);
+    if let Some((id, password)) = store::remembered_peer() {
+        set_text(remote_id, &id);
+        set_text(remote_pw, &password);
+        set_check(remember_peer, true);
+    }
 
     Ui {
         shared,
@@ -563,6 +579,7 @@ unsafe fn build(
         remote_pw,
         show_pw,
         connect,
+        remember_peer,
         hub,
         autostart,
         unattended,
@@ -855,6 +872,11 @@ unsafe fn on_command(window: HWND, id: usize) {
             };
             if view.hub.is_empty() {
                 return fail("Set the server address first (bottom of this window).");
+            }
+            if is_checked(ui.remember_peer) {
+                let _ = store::remember_peer(&proto::format_id(remote), &secret);
+            } else {
+                let _ = store::forget_peer();
             }
             set_text(ui.remote_pw, "");
             start_viewer(ui.shared.clone(), view.hub, remote.to_string(), secret);
