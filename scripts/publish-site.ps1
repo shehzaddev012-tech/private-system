@@ -36,5 +36,5 @@ tar -C $stage -czf "$stage.tgz" .
 $opts = @("-i", $Key, "-o", "BatchMode=yes")
 scp @opts "$stage.tgz" "${Server}:/opt/helm-web/sites.tgz"
 # Unpack beside the live sites, then swap, so visitors never see a half-copied site.
-ssh @opts $Server "cd /opt/helm-web && rm -rf sites.new && mkdir sites.new && tar -xzf sites.tgz -C sites.new && rm sites.tgz && chmod -R a+rX sites.new && rm -rf sites.old && mv sites sites.old && mv sites.new sites && sha256sum sites/vatt.trademint.online/download/vatt.exe"
+ssh @opts $Server "cd /opt/helm-web && rm -rf sites.new && mkdir sites.new && tar -xzf sites.tgz -C sites.new && rm sites.tgz && chmod -R a+rX sites.new && rm -rf sites.old && mv sites sites.old && mv sites.new sites && docker compose restart helm-web && sha256sum sites/vatt.trademint.online/download/vatt.exe"
 "Published. Local SHA-256: $hash"

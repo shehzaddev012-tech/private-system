@@ -34,6 +34,10 @@ pub struct View {
     pub unattended: bool,
     /// Start in the tray when Windows starts.
     pub autostart: bool,
+    /// Replace the password automatically after each session ends. Off by default:
+    /// the same password keeps working until it is changed by hand or by too many
+    /// wrong guesses.
+    pub one_time_password: bool,
     /// Progress or failure of the viewer started from this window.
     pub viewer: String,
     pub viewer_failed: bool,
@@ -47,7 +51,13 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(password: String, hub: String, unattended: bool, autostart: bool) -> Self {
+    pub fn new(
+        password: String,
+        hub: String,
+        unattended: bool,
+        autostart: bool,
+        one_time_password: bool,
+    ) -> Self {
         Self {
             inner: Mutex::new(View {
                 link: Link::Connecting,
@@ -58,6 +68,7 @@ impl Shared {
                 in_session: false,
                 unattended,
                 autostart,
+                one_time_password,
                 viewer: String::new(),
                 viewer_failed: false,
                 viewer_running: false,

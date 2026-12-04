@@ -28,7 +28,10 @@ use harbor_link::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Gdi::{CreateFontW, CreateSolidBrush, DeleteObject, SetBkMode, SetTextColor, HDC},
+    Graphics::Gdi::{
+        CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, SetBkMode, SetTextColor,
+        SetWindowRgn, HDC,
+    },
     System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
     UI::{
         HiDpi::GetDpiForSystem,
@@ -70,7 +73,7 @@ const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 1;
 
 static LAST_LOCAL_INPUT: AtomicU64 = AtomicU64::new(0);
-/// The red bar window, while a session runs.
+/// The session-indicator pill window, while a session runs.
 static BAR: AtomicIsize = AtomicIsize::new(0);
 /// Whether the most recent mouse button press came from the remote side.
 static LAST_PRESS_REMOTE: AtomicBool = AtomicBool::new(false);
@@ -206,7 +209,14 @@ fn handle(
         return Err(anyhow!("you declined a connection from {peer}"));
     }
     shared.update(|v| v.notice.clear());
-    session(sender, receiver, watcher, &peer)
+    let outcome = session(sender, receiver, watcher, &peer);
+    // A session happened (consent was given), so a one-time password has been used.
+    if shared.snapshot().one_time_password {
+        if let Ok(fresh) = store::new_password() {
+            shared.update(|v| v.password = fresh);
+        }
+    }
+    outcome
 }
 
 fn ask_consent(peer: &str) -> bool {
@@ -834,7 +844,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
 }
 
-/// Keep the red bar away from where the remote pointer is going. The viewer cannot see
+/// Keep the pill away from where the remote pointer is going. The viewer cannot see
 /// the bar, so it must never sit under their clicks.
 fn avoid_bar(x: u16, y: u16) {
     let bar = BAR.load(Ordering::SeqCst);
@@ -889,9 +899,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
 }
 
-/// Dark red, as 0x00BBGGRR.
-const BAR_RED: u32 = 0x0020_00B0;
+/// A quiet dark slate, as 0x00BBGGRR: noticeable without being alarming.
+const BAR_BG: u32 = 0x0028_2420;
+/// The small "live" dot, a clear red so it still reads as "something is active".
+const BAR_DOT: u32 = 0x0033_43E5;
 static BAR_BRUSH: AtomicIsize = AtomicIsize::new(0);
+/// The dot control, so its text can be coloured differently from the label next to it.
+static BAR_DOT_STATIC: AtomicIsize = AtomicIsize::new(0);
 
 unsafe extern "system" fn indicator_proc(
     window: HWND,
@@ -921,7 +935,8 @@ unsafe extern "system" fn indicator_proc(
             }
         }
         WM_CTLCOLORSTATIC => {
-            SetTextColor(wparam as HDC, 0x00FF_FFFF);
+            let is_dot = lparam == BAR_DOT_STATIC.load(Ordering::SeqCst);
+            SetTextColor(wparam as HDC, if is_dot { BAR_DOT } else { 0x00FF_FFFF });
             SetBkMode(wparam as HDC, 1); // TRANSPARENT
             BAR_BRUSH.load(Ordering::SeqCst) as LRESULT
         }
@@ -950,15 +965,17 @@ unsafe extern "system" fn indicator_proc(
     }
 }
 
-/// The red "session active" bar at the top of the screen, with a Disconnect button. It is
-/// for the person at this computer, so it is left out of the picture sent to the viewer.
+/// A small floating "session active" control, with a Disconnect button. It is for the
+/// person at this computer, so it is left out of the picture sent to the viewer. It stays
+/// out of the way near a screen corner (see [`avoid_bar`]) and can be dragged anywhere.
 /// Runs until the session is over, then closes the connection (which also stops the
 /// capture and input threads).
 fn indicator(stream: TcpStream, ready: mpsc::Sender<bool>, who: &str) {
     let class = wide("HelmIndicator");
     let title = wide(&format!("Vatt: remote session ACTIVE - {who}"));
-    let text = wide(&format!("REMOTE SESSION ACTIVE  -  {who}"));
-    let label = wide("Disconnect  (Ctrl+Alt+F12)");
+    let dot_text = wide("\u{25CF}");
+    let label_text = wide("Connected");
+    let label = wide("Disconnect");
     let button = wide("BUTTON");
     let static_class = wide("STATIC");
     let face = wide("Segoe UI");
@@ -968,7 +985,7 @@ fn indicator(stream: TcpStream, ready: mpsc::Sender<bool>, who: &str) {
         let s = |v: i32| v * dpi / 96;
         let instance = GetModuleHandleW(ptr::null());
         if BAR_BRUSH.load(Ordering::SeqCst) == 0 {
-            BAR_BRUSH.store(CreateSolidBrush(BAR_RED) as isize, Ordering::SeqCst);
+            BAR_BRUSH.store(CreateSolidBrush(BAR_BG) as isize, Ordering::SeqCst);
         }
         let mut definition: WNDCLASSW = std::mem::zeroed();
         definition.lpfnWndProc = Some(indicator_proc);
@@ -977,14 +994,15 @@ fn indicator(stream: TcpStream, ready: mpsc::Sender<bool>, who: &str) {
         definition.hbrBackground = BAR_BRUSH.load(Ordering::SeqCst) as _;
         definition.hCursor = LoadCursorW(ptr::null_mut(), IDC_ARROW);
         RegisterClassW(&definition);
-        let (width, height) = (s(640), s(48));
+        // A small pill in a top corner, not a bar across the screen.
+        let (width, height, margin) = (s(220), s(40), s(16));
         let window = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.as_ptr(),
             title.as_ptr(),
             WS_POPUP | WS_VISIBLE,
-            (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
-            s(6),
+            GetSystemMetrics(SM_CXSCREEN) - width - margin,
+            margin,
             width,
             height,
             ptr::null_mut(),
@@ -996,16 +1014,22 @@ fn indicator(stream: TcpStream, ready: mpsc::Sender<bool>, who: &str) {
             let _ = ready.send(false);
             return;
         }
+        // Capsule shape: fully rounded ends.
+        SetWindowRgn(
+            window,
+            CreateRoundRectRgn(0, 0, width, height, height, height),
+            1,
+        );
         // 0x11 hides it from screen capture (Windows 10 2004+); 0x01 shows a black box instead.
         if SetWindowDisplayAffinity(window, 0x11) == 0 {
             SetWindowDisplayAffinity(window, 0x01);
         }
         let font = CreateFontW(
-            -(10 * dpi / 72),
+            -(9 * dpi / 72),
             0,
             0,
             0,
-            700,
+            600,
             0,
             0,
             0,
@@ -1016,14 +1040,29 @@ fn indicator(stream: TcpStream, ready: mpsc::Sender<bool>, who: &str) {
             0,
             face.as_ptr(),
         );
+        let dot = CreateWindowExW(
+            0,
+            static_class.as_ptr(),
+            dot_text.as_ptr(),
+            WS_CHILD | WS_VISIBLE | 0x200, // SS_CENTERIMAGE
+            s(16),
+            0,
+            s(18),
+            height,
+            window,
+            ptr::null_mut(),
+            instance,
+            ptr::null(),
+        );
+        BAR_DOT_STATIC.store(dot as isize, Ordering::SeqCst);
         let name = CreateWindowExW(
             0,
             static_class.as_ptr(),
-            text.as_ptr(),
+            label_text.as_ptr(),
             WS_CHILD | WS_VISIBLE | 0x200, // SS_CENTERIMAGE
-            s(18),
+            s(36),
             0,
-            s(380),
+            s(84),
             height,
             window,
             ptr::null_mut(),
@@ -1035,15 +1074,16 @@ fn indicator(stream: TcpStream, ready: mpsc::Sender<bool>, who: &str) {
             button.as_ptr(),
             label.as_ptr(),
             WS_CHILD | WS_VISIBLE,
-            s(410),
-            s(8),
-            s(216),
-            s(32),
+            s(124),
+            s(6),
+            s(86),
+            s(28),
             window,
             BUTTON_ID as _,
             instance,
             ptr::null(),
         );
+        SendMessageW(dot, WM_SETFONT, font as WPARAM, 1);
         SendMessageW(name, WM_SETFONT, font as WPARAM, 1);
         SendMessageW(disconnect, WM_SETFONT, font as WPARAM, 1);
         SetTimer(window, TIMER_ID, 200, None);
@@ -1100,7 +1140,7 @@ mod tests {
         f64::from(lit) / f64::from(total)
     }
 
-    /// The red bar must be visible on this screen but absent from what the viewer receives.
+    /// The indicator pill must be visible on this screen but absent from what the viewer receives.
     #[test]
     fn indicator_is_shown_locally_but_not_in_the_shared_picture() {
         if screen::capture(false).is_err() {
@@ -1168,9 +1208,10 @@ mod tests {
             SESSION_OVER.store(false, Ordering::SeqCst);
             let mut rect = std::mem::zeroed();
             GetWindowRect(window, &mut rect);
+            // Dead centre of the pill: inside the solid fill regardless of the rounded ends.
             (
-                rect.left + 4 - GetSystemMetrics(SM_XVIRTUALSCREEN),
-                rect.top + 4 - GetSystemMetrics(SM_YVIRTUALSCREEN),
+                (rect.left + rect.right) / 2 - GetSystemMetrics(SM_XVIRTUALSCREEN),
+                (rect.top + rect.bottom) / 2 - GetSystemMetrics(SM_YVIRTUALSCREEN),
             )
         };
         let shared = screen::capture(false).unwrap();
@@ -1182,7 +1223,7 @@ mod tests {
             shared.pixels[at + 1],
             shared.pixels[at + 2],
         );
-        let is_bar = b.abs_diff(0x20) < 8 && g < 8 && r.abs_diff(0xB0) < 8;
+        let is_bar = b.abs_diff(0x20) < 10 && g.abs_diff(0x24) < 10 && r.abs_diff(0x28) < 10;
         SESSION_OVER.store(true, Ordering::SeqCst);
         bar.join().unwrap();
         assert!(
