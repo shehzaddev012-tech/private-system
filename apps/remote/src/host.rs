@@ -31,12 +31,11 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
     UI::{
         Input::KeyboardAndMouse::{
-            RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
-            INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
-            MOD_ALT, MOD_CONTROL, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-            MOUSEINPUT, VK_F12,
+            RegisterHotKey, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOD_ALT, MOD_CONTROL,
+            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+            MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+            MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_F12,
         },
         WindowsAndMessaging::*,
     },
@@ -63,16 +62,26 @@ const BUSY_FOR_MS: u64 = 1500;
 static LAST_REMOTE_INPUT: AtomicU64 = AtomicU64::new(0);
 /// Wrong passwords in a row before a new password is generated.
 const MAX_FAILURES: u32 = 5;
-const TIMER_ID: usize = 1;
 const HOTKEY_ID: i32 = 1;
 
 static LAST_LOCAL_INPUT: AtomicU64 = AtomicU64::new(0);
-static SESSION_OVER: AtomicBool = AtomicBool::new(false);
+/// Whether [`session_monitor`]'s hooks are installed; a session may only start once this
+/// is true, since without them remote input could never be overridden locally.
+static MONITOR_READY: AtomicBool = AtomicBool::new(false);
 
-/// Ends the current session from outside this module: the main window's own
+/// One flag per connected viewer, so ending one session never touches the others.
+static SESSIONS: Mutex<Vec<Arc<AtomicBool>>> = Mutex::new(Vec::new());
+
+/// Whoever connected first gets the mouse and keyboard; everyone else only watches,
+/// so two people can never fight over the same pointer. Freed when that viewer leaves.
+static CONTROLLER: AtomicBool = AtomicBool::new(false);
+
+/// Ends every current session from outside this module: the main window's own
 /// Disconnect button, or Ctrl+Alt+F12.
 pub fn request_disconnect() {
-    SESSION_OVER.store(true, Ordering::SeqCst);
+    for over in SESSIONS.lock().unwrap().iter() {
+        over.store(true, Ordering::SeqCst);
+    }
 }
 
 static FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -83,6 +92,11 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// Start the background thread that keeps this computer reachable.
 pub fn start(shared: Arc<Shared>) {
+    // Runs for as long as the program does: local-input tracking and the Ctrl+Alt+F12
+    // hotkey are not tied to any one session, since several can be active at once.
+    let (ready_tx, ready_rx) = mpsc::channel();
+    thread::spawn(move || session_monitor(ready_tx));
+    let _ = ready_rx.recv();
     thread::spawn(move || run(&shared));
 }
 
@@ -148,10 +162,7 @@ fn spawn_handler(
         let Ok(stream) = client::accept(&hub, &incoming.ticket) else {
             return;
         };
-        if !shared.begin_session() {
-            channel::refuse_busy(stream);
-            return;
-        }
+        shared.begin_session();
         let outcome = handle(&shared, stream, &identity, id, &incoming);
         shared.end_session();
         match outcome {
@@ -250,7 +261,6 @@ fn flush(sender: &Sender) {
 }
 
 fn session(sender: Sender, receiver: Receiver, stream: TcpStream, peer: &str) -> Result<()> {
-    SESSION_OVER.store(false, Ordering::SeqCst);
     // 1 ms timer resolution for the session, so the short capture tick is real
     // (Windows otherwise rounds sleeps up to about 16 ms).
     // SAFETY: paired with timeEndPeriod below.
@@ -261,26 +271,52 @@ fn session(sender: Sender, receiver: Receiver, stream: TcpStream, peer: &str) ->
     result
 }
 
-fn session_inner(
-    sender: Sender,
-    mut receiver: Receiver,
-    stream: TcpStream,
-    _peer: &str,
-) -> Result<()> {
+fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream, _peer: &str) -> Result<()> {
     // No local-priority guard, no session: without it a remote click could never be
     // overridden by the person actually sitting at this computer.
-    let (ready_tx, ready_rx) = mpsc::channel();
-    let monitor = thread::spawn(move || session_monitor(ready_tx));
-    if ready_rx.recv() != Ok(true) {
-        SESSION_OVER.store(true, Ordering::SeqCst);
-        let _ = monitor.join();
+    if !MONITOR_READY.load(Ordering::SeqCst) {
         channel::close(&stream);
         return Err(anyhow!(
             "could not watch this computer's own mouse and keyboard"
         ));
     }
+    let over = Arc::new(AtomicBool::new(false));
+    SESSIONS.lock().unwrap().push(over.clone());
+    // First to arrive controls the mouse and keyboard; later viewers only watch, so two
+    // people can never fight over the same pointer.
+    let is_controller = CONTROLLER
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok();
+    let result = session_body(&sender, receiver, &stream, &over, is_controller);
+    over.store(true, Ordering::SeqCst);
+    SESSIONS
+        .lock()
+        .unwrap()
+        .retain(|entry| !Arc::ptr_eq(entry, &over));
+    if is_controller {
+        CONTROLLER.store(false, Ordering::SeqCst);
+    }
+    result
+}
 
-    post(&sender, HostMessage::Answer(true))?;
+fn session_body(
+    sender: &Sender,
+    mut receiver: Receiver,
+    stream: &TcpStream,
+    over: &Arc<AtomicBool>,
+    is_controller: bool,
+) -> Result<()> {
+    post(sender, HostMessage::Answer(true))?;
+    if !is_controller {
+        let _ = post(
+            sender,
+            HostMessage::Notice(
+                "Someone else is already in control. You can watch, but your mouse and \
+                 keyboard will not reach the other computer until they disconnect."
+                    .into(),
+            ),
+        );
+    }
     // The viewer never sends screen data; camera pictures are bounded.
     receiver.set_limit(Lane::Bulk, 0);
     receiver.set_limit(Lane::Media, 1024 * 1024);
@@ -288,22 +324,29 @@ fn session_inner(
     let input_drawn = drawn.clone();
     let input_stream = stream.try_clone()?;
     let input_sender = sender.clone();
+    let input_over = over.clone();
     let input = thread::spawn(move || {
-        let result = input_loop(receiver, &input_drawn, Media::new(input_sender));
-        SESSION_OVER.store(true, Ordering::SeqCst);
+        let result = input_loop(
+            receiver,
+            &input_drawn,
+            Media::new(input_sender),
+            &input_over,
+            is_controller,
+        );
+        input_over.store(true, Ordering::SeqCst);
         channel::close(&input_stream);
         result
     });
     let cursor_sender = sender.clone();
-    let cursor = thread::spawn(move || cursor_loop(&cursor_sender));
+    let cursor_over = over.clone();
+    let cursor = thread::spawn(move || cursor_loop(&cursor_sender, &cursor_over));
 
-    let result = capture_loop(&sender, &drawn);
-    SESSION_OVER.store(true, Ordering::SeqCst);
+    let result = capture_loop(sender, &drawn, over);
+    over.store(true, Ordering::SeqCst);
     sender.shutdown();
-    channel::close(&stream);
+    channel::close(stream);
     let _ = input.join();
     let _ = cursor.join();
-    let _ = monitor.join();
     result
 }
 
@@ -379,7 +422,7 @@ impl Pace {
     }
 }
 
-fn capture_loop(sender: &Sender, drawn: &AtomicU64) -> Result<()> {
+fn capture_loop(sender: &Sender, drawn: &AtomicU64, over: &AtomicBool) -> Result<()> {
     let mut previous: Option<screen::Image> = None;
     let mut sent = 0u64;
     let mut pace = Pace::new();
@@ -387,7 +430,7 @@ fn capture_loop(sender: &Sender, drawn: &AtomicU64) -> Result<()> {
     // Quality each tile was last sent at, and when it last changed.
     let mut sharpness: std::collections::HashMap<(usize, usize), (u8, Instant)> =
         std::collections::HashMap::new();
-    while !SESSION_OVER.load(Ordering::SeqCst) {
+    while !over.load(Ordering::SeqCst) {
         // SAFETY: no preconditions.
         let busy = unsafe { GetTickCount64() }
             .saturating_sub(LAST_REMOTE_INPUT.load(Ordering::Relaxed))
@@ -476,11 +519,11 @@ fn capture_loop(sender: &Sender, drawn: &AtomicU64) -> Result<()> {
 
 /// Sends the pointer position and shape on their own, about 60 times a second, so the
 /// pointer moves smoothly even when screen updates are slow.
-fn cursor_loop(sender: &Sender) {
+fn cursor_loop(sender: &Sender, over: &AtomicBool) {
     let mut last = None;
     let mut shapes = HashSet::new();
     let mut shape = 0usize;
-    while !SESSION_OVER.load(Ordering::SeqCst) {
+    while !over.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(16));
         let Some((x, y, visible, handle)) = screen::cursor_state() else {
             continue;
@@ -684,7 +727,13 @@ impl Media {
     }
 }
 
-fn input_loop(mut receiver: Receiver, drawn: &AtomicU64, mut media: Media) -> Result<()> {
+fn input_loop(
+    mut receiver: Receiver,
+    drawn: &AtomicU64,
+    mut media: Media,
+    over: &AtomicBool,
+    is_controller: bool,
+) -> Result<()> {
     let mut held = Held::default();
     let result = loop {
         let message = match receiver
@@ -701,20 +750,26 @@ fn input_loop(mut receiver: Receiver, drawn: &AtomicU64, mut media: Media) -> Re
                 continue;
             }
         };
-        if SESSION_OVER.load(Ordering::SeqCst) {
+        if over.load(Ordering::SeqCst) {
             break Ok(());
+        }
+        if matches!(input, Input::FrameDone) {
+            drawn.fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
+        // A view-only viewer: their mouse and keyboard never reach this computer.
+        if !is_controller {
+            continue;
         }
         // SAFETY: no preconditions.
         let now = unsafe { GetTickCount64() };
-        if !matches!(input, Input::FrameDone | Input::Ping) {
+        if !matches!(input, Input::Ping) {
             LAST_REMOTE_INPUT.store(now, Ordering::Relaxed);
         }
         let local_active =
             now.saturating_sub(LAST_LOCAL_INPUT.load(Ordering::SeqCst)) < LOCAL_PRIORITY_MS;
         match input {
-            Input::FrameDone => {
-                drawn.fetch_add(1, Ordering::SeqCst);
-            }
+            Input::FrameDone => unreachable!(),
             Input::Ping => {}
             Input::ReleaseAll => held.release(),
             // Releases are always honoured; everything else yields to the local person.
@@ -846,16 +901,17 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
 }
 
-/// Watches this computer's own mouse and keyboard so remote input can be overridden the
-/// moment a local person touches either one, and listens for Ctrl+Alt+F12 as a way to end
-/// the session without touching the main window. It has no window of its own: the main
-/// window is the visible part of this session (see [`crate::ui`]), and its own
-/// "A remote session is active" status, shown there as soon as a session starts, is the
-/// identifiable indicator; the Disconnect control there is how it is ended by hand.
+/// Watches this computer's own mouse and keyboard, for the whole time Vatt runs, so
+/// remote input can be overridden the moment a local person touches either one, and
+/// listens for Ctrl+Alt+F12 as a way to end every current session without touching the
+/// main window. It has no window of its own: the main window is the visible part of a
+/// session (see [`crate::ui`]), and its own "A remote session is active" status, shown
+/// there as soon as anyone connects, is the identifiable indicator; the Disconnect
+/// control there is how it is ended by hand. Not tied to any one session: several
+/// viewers can be connected at once, and this keeps running for all of them.
 fn session_monitor(ready: mpsc::Sender<bool>) {
     let class = wide("HelmSessionMonitor");
-    // SAFETY: the class name outlives the window; the hooks are removed before this
-    // function returns.
+    // SAFETY: the class name outlives the window, which in turn outlives the program.
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
         let mut definition: WNDCLASSW = std::mem::zeroed();
@@ -882,27 +938,17 @@ fn session_monitor(ready: mpsc::Sender<bool>) {
             let _ = ready.send(false);
             return;
         }
-        SetTimer(window, TIMER_ID, 200, None);
         RegisterHotKey(window, HOTKEY_ID, MOD_CONTROL | MOD_ALT, u32::from(VK_F12));
         let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0);
         let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0);
-        // Without the hooks local priority cannot be guaranteed.
+        // Without the hooks local priority cannot be guaranteed, so no session may start.
         let hooked = !mouse.is_null() && !keyboard.is_null();
+        MONITOR_READY.store(hooked, Ordering::SeqCst);
         let _ = ready.send(hooked);
-        if !hooked {
-            SESSION_OVER.store(true, Ordering::SeqCst);
-        }
         let mut message: MSG = std::mem::zeroed();
         while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&message);
             DispatchMessageW(&message);
-        }
-        UnregisterHotKey(window, HOTKEY_ID);
-        if !mouse.is_null() {
-            UnhookWindowsHookEx(mouse);
-        }
-        if !keyboard.is_null() {
-            UnhookWindowsHookEx(keyboard);
         }
     }
 }
@@ -915,17 +961,7 @@ unsafe extern "system" fn monitor_proc(
 ) -> LRESULT {
     match message {
         WM_HOTKEY => {
-            SESSION_OVER.store(true, Ordering::SeqCst);
-            0
-        }
-        WM_TIMER => {
-            if SESSION_OVER.load(Ordering::SeqCst) {
-                DestroyWindow(window);
-            }
-            0
-        }
-        WM_DESTROY => {
-            PostQuitMessage(0);
+            request_disconnect();
             0
         }
         _ => DefWindowProcW(window, message, wparam, lparam),
@@ -936,39 +972,41 @@ unsafe extern "system" fn monitor_proc(
 mod tests {
     use super::*;
 
-    /// Starts cleanly, and can be ended either by the hotkey or by someone else setting
-    /// `SESSION_OVER` (the main window's own Disconnect control does the latter).
+    /// Installs cleanly, and keeps running for the program's whole life (it is no longer
+    /// tied to any one session, since several can be active at once).
     #[test]
-    fn session_monitor_starts_and_stops() {
-        SESSION_OVER.store(false, Ordering::SeqCst);
+    fn session_monitor_installs_hooks() {
         let (tx, rx) = mpsc::channel();
-        let monitor = thread::spawn(move || session_monitor(tx));
+        thread::spawn(move || session_monitor(tx));
         assert_eq!(rx.recv(), Ok(true), "the hooks must install");
+        assert!(MONITOR_READY.load(Ordering::SeqCst));
+    }
 
-        // SAFETY: a message-only window search for the one this test just created.
-        let window = unsafe {
-            let class = wide("HelmSessionMonitor");
-            let mut window = ptr::null_mut();
-            for _ in 0..50 {
-                window = FindWindowExW(HWND_MESSAGE, ptr::null_mut(), class.as_ptr(), ptr::null());
-                if !window.is_null() {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            window
-        };
-        assert!(
-            !window.is_null(),
-            "the monitor's message-only window must exist"
+    /// The Disconnect button and the hotkey both end every connected viewer, not just one.
+    #[test]
+    fn request_disconnect_flips_every_registered_session() {
+        let (a, b) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
         );
+        SESSIONS.lock().unwrap().extend([a.clone(), b.clone()]);
+        request_disconnect();
+        assert!(a.load(Ordering::SeqCst));
+        assert!(b.load(Ordering::SeqCst));
+        SESSIONS.lock().unwrap().clear();
+    }
 
-        // SAFETY: a plain message send to our own window.
-        unsafe { SendMessageW(window, WM_HOTKEY, HOTKEY_ID as usize, 0) };
+    #[test]
+    fn hotkey_ends_every_session() {
+        let flag = Arc::new(AtomicBool::new(false));
+        SESSIONS.lock().unwrap().push(flag.clone());
+        // SAFETY: for WM_HOTKEY, monitor_proc only calls request_disconnect(); it does not
+        // touch `window` or `lparam`.
+        unsafe { monitor_proc(ptr::null_mut(), WM_HOTKEY, HOTKEY_ID as usize, 0) };
         assert!(
-            SESSION_OVER.load(Ordering::SeqCst),
-            "Ctrl+Alt+F12 must end the session"
+            flag.load(Ordering::SeqCst),
+            "Ctrl+Alt+F12 must end every session"
         );
-        monitor.join().unwrap();
+        SESSIONS.lock().unwrap().clear();
     }
 }
