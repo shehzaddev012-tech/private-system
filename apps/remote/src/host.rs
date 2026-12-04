@@ -79,11 +79,6 @@ static BAR: AtomicIsize = AtomicIsize::new(0);
 static LAST_PRESS_REMOTE: AtomicBool = AtomicBool::new(false);
 static SESSION_OVER: AtomicBool = AtomicBool::new(false);
 
-/// Ends the current session from outside this module (the main window's own
-/// "Disconnect now" button), the same as pressing Disconnect on the floating pill.
-pub fn request_disconnect() {
-    SESSION_OVER.store(true, Ordering::SeqCst);
-}
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 
 fn wide(text: &str) -> Vec<u16> {
