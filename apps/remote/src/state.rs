@@ -1,7 +1,7 @@
 //! State shared between the window and the background host thread.
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicIsize, Ordering},
+    atomic::{AtomicIsize, AtomicU32, Ordering},
     Mutex,
 };
 
@@ -47,7 +47,10 @@ pub struct View {
 pub struct Shared {
     inner: Mutex<View>,
     window: AtomicIsize,
-    busy: AtomicBool,
+    /// How many viewers are currently connected. Several may be connected at once
+    /// (everyone sees the screen); see [`crate::host`] for who may control the mouse
+    /// and keyboard while that is true.
+    sessions: AtomicU32,
 }
 
 impl Shared {
@@ -74,7 +77,7 @@ impl Shared {
                 viewer_running: false,
             }),
             window: AtomicIsize::new(0),
-            busy: AtomicBool::new(false),
+            sessions: AtomicU32::new(0),
         }
     }
 
@@ -96,20 +99,16 @@ impl Shared {
         }
     }
 
-    /// Claim the single session slot. `false` if it is taken.
-    pub fn begin_session(&self) -> bool {
-        let won = self
-            .busy
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
-        if won {
-            self.update(|v| v.in_session = true);
-        }
-        won
+    /// A viewer joined. Several may be connected at the same time.
+    pub fn begin_session(&self) {
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        self.update(|v| v.in_session = true);
     }
 
     pub fn end_session(&self) {
-        self.busy.store(false, Ordering::SeqCst);
-        self.update(|v| v.in_session = false);
+        let left = self.sessions.fetch_sub(1, Ordering::SeqCst) - 1;
+        if left == 0 {
+            self.update(|v| v.in_session = false);
+        }
     }
 }
