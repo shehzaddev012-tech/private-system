@@ -52,6 +52,7 @@ const ID_AUTOSTART: usize = 130;
 const ID_CAMERA: usize = 140;
 const ID_DISCONNECT_NOW: usize = 142;
 const ID_REMEMBER_PEER: usize = 143;
+const ID_SWITCH_CONTROL: usize = 144;
 /// Whether a session was active the last time `WM_REFRESH` ran (edge-detects session start).
 static WAS_IN_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const ID_SHOW_PW: usize = 141;
@@ -103,9 +104,8 @@ enum ButtonKind {
 fn button_kind(id: usize) -> Option<ButtonKind> {
     match id {
         ID_CONNECT => Some(ButtonKind::Primary),
-        ID_COPY_ID | ID_COPY_PW | ID_NEW_PW | ID_SAVE_HUB | ID_CAMERA | ID_DISCONNECT_NOW => {
-            Some(ButtonKind::Secondary)
-        }
+        ID_COPY_ID | ID_COPY_PW | ID_NEW_PW | ID_SAVE_HUB | ID_CAMERA | ID_DISCONNECT_NOW
+        | ID_SWITCH_CONTROL => Some(ButtonKind::Secondary),
         _ => None,
     }
 }
@@ -127,6 +127,7 @@ struct Ui {
     one_time: isize,
     camera: isize,
     disconnect_now: isize,
+    switch_control: isize,
     labels: Vec<isize>,
     /// Section titles, painted on the window's own grey background, not a card.
     headers: Vec<isize>,
@@ -427,7 +428,16 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_DISCONNECT_NOW,
-        (278, 170, 96, 32),
+        (278, 166, 96, 26),
+        normal,
+    );
+    let switch_control = m.make(
+        "BUTTON",
+        "Switch control",
+        tab | BS_OWNERDRAW,
+        0,
+        ID_SWITCH_CONTROL,
+        (278, 194, 96, 26),
         normal,
     );
     let autostart = m.make(
@@ -586,6 +596,7 @@ unsafe fn build(
         one_time,
         camera,
         disconnect_now,
+        switch_control,
         labels,
         headers,
     }
@@ -624,7 +635,22 @@ fn refresh() {
         &view.id.map_or_else(|| "...".to_string(), proto::format_id),
     );
     set_text(ui.pw_value, &password::display(&view.password));
-    set_text(ui.status, &status_text(&view));
+    let viewers = host::connected_viewers();
+    let mut status = status_text(&view);
+    if viewers.len() > 1 {
+        status.push_str("\r\nConnected: ");
+        let parts: Vec<String> = viewers
+            .iter()
+            .map(|(_, peer, controls)| {
+                format!(
+                    "{peer} ({})",
+                    if *controls { "controlling" } else { "watching" }
+                )
+            })
+            .collect();
+        status.push_str(&parts.join(", "));
+    }
+    set_text(ui.status, &status);
     set_text(ui.viewer_status, &view.viewer);
     set_check(ui.autostart, view.autostart);
     let (camera_text, camera_enabled) = if !crate::camera::available() {
@@ -648,6 +674,10 @@ fn refresh() {
         ShowWindow(
             ui.disconnect_now as HWND,
             if view.in_session { SW_SHOW } else { SW_HIDE },
+        );
+        ShowWindow(
+            ui.switch_control as HWND,
+            if viewers.len() > 1 { SW_SHOW } else { SW_HIDE },
         );
     }
     // SAFETY: valid child windows of the main window.
@@ -836,6 +866,16 @@ unsafe fn on_command(window: HWND, id: usize) {
             }
         }
         ID_DISCONNECT_NOW => crate::host::request_disconnect(),
+        ID_SWITCH_CONTROL => {
+            let viewers = host::connected_viewers();
+            let next = match viewers.iter().position(|(_, _, controls)| *controls) {
+                Some(pos) => viewers.get(pos + 1).or_else(|| viewers.first()),
+                None => viewers.first(),
+            };
+            if let Some((id, _, _)) = next {
+                host::give_control(*id);
+            }
+        }
         ID_ONE_TIME => {
             let want = is_checked(ui.one_time);
             match store::set_one_time_password(want) {

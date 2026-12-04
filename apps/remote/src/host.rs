@@ -69,19 +69,46 @@ static LAST_LOCAL_INPUT: AtomicU64 = AtomicU64::new(0);
 /// is true, since without them remote input could never be overridden locally.
 static MONITOR_READY: AtomicBool = AtomicBool::new(false);
 
-/// One flag per connected viewer, so ending one session never touches the others.
-static SESSIONS: Mutex<Vec<Arc<AtomicBool>>> = Mutex::new(Vec::new());
+/// A connected viewer, so ending one session never touches the others.
+struct SessionEntry {
+    id: u64,
+    peer: String,
+    over: Arc<AtomicBool>,
+}
 
-/// Whoever connected first gets the mouse and keyboard; everyone else only watches,
-/// so two people can never fight over the same pointer. Freed when that viewer leaves.
-static CONTROLLER: AtomicBool = AtomicBool::new(false);
+static SESSIONS: Mutex<Vec<SessionEntry>> = Mutex::new(Vec::new());
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Which connected viewer may send mouse and keyboard input, chosen by the person at
+/// this computer; `None` means nobody. Checked on every input message, so control can
+/// be switched mid-session -- two viewers can never fight over the same pointer, because
+/// only the one named here is ever allowed to move it.
+static CONTROLLER: Mutex<Option<u64>> = Mutex::new(None);
 
 /// Ends every current session from outside this module: the main window's own
 /// Disconnect button, or Ctrl+Alt+F12.
 pub fn request_disconnect() {
-    for over in SESSIONS.lock().unwrap().iter() {
-        over.store(true, Ordering::SeqCst);
+    for entry in SESSIONS.lock().unwrap().iter() {
+        entry.over.store(true, Ordering::SeqCst);
     }
+}
+
+/// Connected viewers, for the main window to list: each one's address and whether it
+/// currently controls the mouse and keyboard.
+pub fn connected_viewers() -> Vec<(u64, String, bool)> {
+    let controller = *CONTROLLER.lock().unwrap();
+    SESSIONS
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|entry| (entry.id, entry.peer.clone(), controller == Some(entry.id)))
+        .collect()
+}
+
+/// Give one connected viewer the mouse and keyboard; every other one becomes view-only.
+/// Only the person at this computer can do this, from the main window.
+pub fn give_control(id: u64) {
+    *CONTROLLER.lock().unwrap() = Some(id);
 }
 
 static FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -271,7 +298,7 @@ fn session(sender: Sender, receiver: Receiver, stream: TcpStream, peer: &str) ->
     result
 }
 
-fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream, _peer: &str) -> Result<()> {
+fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream, peer: &str) -> Result<()> {
     // No local-priority guard, no session: without it a remote click could never be
     // overridden by the person actually sitting at this computer.
     if !MONITOR_READY.load(Ordering::SeqCst) {
@@ -280,22 +307,33 @@ fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream, _peer: &
             "could not watch this computer's own mouse and keyboard"
         ));
     }
+    let id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
     let over = Arc::new(AtomicBool::new(false));
-    SESSIONS.lock().unwrap().push(over.clone());
-    // First to arrive controls the mouse and keyboard; later viewers only watch, so two
-    // people can never fight over the same pointer.
-    let is_controller = CONTROLLER
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_ok();
-    let result = session_body(&sender, receiver, &stream, &over, is_controller);
-    over.store(true, Ordering::SeqCst);
-    SESSIONS
-        .lock()
-        .unwrap()
-        .retain(|entry| !Arc::ptr_eq(entry, &over));
-    if is_controller {
-        CONTROLLER.store(false, Ordering::SeqCst);
+    SESSIONS.lock().unwrap().push(SessionEntry {
+        id,
+        peer: peer.to_string(),
+        over: over.clone(),
+    });
+    // The first viewer gets the mouse and keyboard so the common case (one viewer) just
+    // works; with more than one, the person at this computer can hand control to any of
+    // them from the main window (see `give_control`).
+    {
+        let mut controller = CONTROLLER.lock().unwrap();
+        if controller.is_none() {
+            *controller = Some(id);
+        }
     }
+    let result = session_body(&sender, receiver, &stream, &over, id);
+    over.store(true, Ordering::SeqCst);
+    SESSIONS.lock().unwrap().retain(|entry| entry.id != id);
+    // Someone has to be handed control when the person holding it leaves, otherwise it
+    // is lost forever; the next remaining viewer, if any, is as good a default as the
+    // person at this computer can make without being asked.
+    let mut controller = CONTROLLER.lock().unwrap();
+    if *controller == Some(id) {
+        *controller = SESSIONS.lock().unwrap().first().map(|entry| entry.id);
+    }
+    drop(controller);
     result
 }
 
@@ -304,19 +342,9 @@ fn session_body(
     mut receiver: Receiver,
     stream: &TcpStream,
     over: &Arc<AtomicBool>,
-    is_controller: bool,
+    id: u64,
 ) -> Result<()> {
     post(sender, HostMessage::Answer(true))?;
-    if !is_controller {
-        let _ = post(
-            sender,
-            HostMessage::Notice(
-                "Someone else is already in control. You can watch, but your mouse and \
-                 keyboard will not reach the other computer until they disconnect."
-                    .into(),
-            ),
-        );
-    }
     // The viewer never sends screen data; camera pictures are bounded.
     receiver.set_limit(Lane::Bulk, 0);
     receiver.set_limit(Lane::Media, 1024 * 1024);
@@ -331,7 +359,7 @@ fn session_body(
             &input_drawn,
             Media::new(input_sender),
             &input_over,
-            is_controller,
+            id,
         );
         input_over.store(true, Ordering::SeqCst);
         channel::close(&input_stream);
@@ -732,7 +760,7 @@ fn input_loop(
     drawn: &AtomicU64,
     mut media: Media,
     over: &AtomicBool,
-    is_controller: bool,
+    id: u64,
 ) -> Result<()> {
     let mut held = Held::default();
     let result = loop {
@@ -757,8 +785,10 @@ fn input_loop(
             drawn.fetch_add(1, Ordering::SeqCst);
             continue;
         }
-        // A view-only viewer: their mouse and keyboard never reach this computer.
-        if !is_controller {
+        // View-only unless the person at this computer gave this viewer control; checked
+        // on every message, since control can be switched mid-session.
+        if *CONTROLLER.lock().unwrap() != Some(id) {
+            held.release();
             continue;
         }
         // SAFETY: no preconditions.
@@ -982,6 +1012,14 @@ mod tests {
         assert!(MONITOR_READY.load(Ordering::SeqCst));
     }
 
+    fn entry(id: u64, over: &Arc<AtomicBool>) -> SessionEntry {
+        SessionEntry {
+            id,
+            peer: "1.2.3.4".into(),
+            over: over.clone(),
+        }
+    }
+
     /// The Disconnect button and the hotkey both end every connected viewer, not just one.
     #[test]
     fn request_disconnect_flips_every_registered_session() {
@@ -989,7 +1027,10 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         );
-        SESSIONS.lock().unwrap().extend([a.clone(), b.clone()]);
+        SESSIONS
+            .lock()
+            .unwrap()
+            .extend([entry(1, &a), entry(2, &b)]);
         request_disconnect();
         assert!(a.load(Ordering::SeqCst));
         assert!(b.load(Ordering::SeqCst));
@@ -999,7 +1040,7 @@ mod tests {
     #[test]
     fn hotkey_ends_every_session() {
         let flag = Arc::new(AtomicBool::new(false));
-        SESSIONS.lock().unwrap().push(flag.clone());
+        SESSIONS.lock().unwrap().push(entry(1, &flag));
         // SAFETY: for WM_HOTKEY, monitor_proc only calls request_disconnect(); it does not
         // touch `window` or `lparam`.
         unsafe { monitor_proc(ptr::null_mut(), WM_HOTKEY, HOTKEY_ID as usize, 0) };
@@ -1008,5 +1049,28 @@ mod tests {
             "Ctrl+Alt+F12 must end every session"
         );
         SESSIONS.lock().unwrap().clear();
+    }
+
+    /// The person at this computer can hand control to a different connected viewer, and
+    /// only the viewer named in `CONTROLLER` is ever reported as controlling.
+    #[test]
+    fn give_control_switches_the_controller() {
+        let over = Arc::new(AtomicBool::new(false));
+        SESSIONS
+            .lock()
+            .unwrap()
+            .extend([entry(10, &over), entry(11, &over)]);
+        give_control(10);
+        assert_eq!(
+            connected_viewers(),
+            vec![(10, "1.2.3.4".into(), true), (11, "1.2.3.4".into(), false)]
+        );
+        give_control(11);
+        assert_eq!(
+            connected_viewers(),
+            vec![(10, "1.2.3.4".into(), false), (11, "1.2.3.4".into(), true)]
+        );
+        SESSIONS.lock().unwrap().clear();
+        *CONTROLLER.lock().unwrap() = None;
     }
 }
