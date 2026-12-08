@@ -228,3 +228,28 @@ pub fn set_autostart(on: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// "Remember this ID & password" round-trips through the sealed store, and forgetting
+    /// it clears it again — the save on tick, restore on next launch, must actually work.
+    #[test]
+    fn remember_peer_round_trips_and_forget_clears_it() {
+        let previous = remembered_peer();
+
+        remember_peer("123456789", "abcdefghijkl").unwrap();
+        assert_eq!(
+            remembered_peer(),
+            Some(("123456789".to_string(), "abcdefghijkl".to_string()))
+        );
+
+        forget_peer().unwrap();
+        assert_eq!(remembered_peer(), None);
+
+        if let Some((id, password)) = previous {
+            remember_peer(&id, &password).unwrap();
+        }
+    }
+}
