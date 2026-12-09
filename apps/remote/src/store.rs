@@ -56,6 +56,13 @@ pub fn new_password() -> Result<String> {
     Ok(fresh)
 }
 
+/// Replace the access password with one the person chose themselves. `chosen` must already
+/// be a normalized (valid) password; this just seals and stores it.
+pub fn set_password(chosen: &str) -> Result<()> {
+    keys().store("password", chosen.as_bytes())?;
+    Ok(())
+}
+
 /// The hub address: saved setting, else the built-in one, else empty.
 pub fn hub() -> String {
     fs::read_to_string(dir().join("server.txt"))

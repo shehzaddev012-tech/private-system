@@ -43,6 +43,8 @@ use crate::{
 const ID_COPY_ID: usize = 101;
 const ID_COPY_PW: usize = 102;
 const ID_NEW_PW: usize = 103;
+const ID_SET_PW: usize = 104;
+const ID_SET_PW_EDIT: usize = 105;
 const ID_REMOTE_ID: usize = 110;
 const ID_REMOTE_PW: usize = 111;
 const ID_CONNECT: usize = 112;
@@ -57,6 +59,7 @@ const ID_SWITCH_CONTROL: usize = 144;
 static WAS_IN_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const ID_SHOW_PW: usize = 141;
 const EM_SETPASSWORDCHAR: u32 = 0xCC;
+const EM_SETCUEBANNER: u32 = 0x1501;
 /// Segoe MDL2 Assets glyphs: an eye, and a crossed-out eye.
 const EYE: &str = "\u{E890}";
 const EYE_OFF: &str = "\u{ED1A}";
@@ -104,8 +107,8 @@ enum ButtonKind {
 fn button_kind(id: usize) -> Option<ButtonKind> {
     match id {
         ID_CONNECT => Some(ButtonKind::Primary),
-        ID_COPY_ID | ID_COPY_PW | ID_NEW_PW | ID_SAVE_HUB | ID_CAMERA | ID_DISCONNECT_NOW
-        | ID_SWITCH_CONTROL => Some(ButtonKind::Secondary),
+        ID_COPY_ID | ID_COPY_PW | ID_NEW_PW | ID_SET_PW | ID_SAVE_HUB | ID_CAMERA
+        | ID_DISCONNECT_NOW | ID_SWITCH_CONTROL => Some(ButtonKind::Secondary),
         _ => None,
     }
 }
@@ -114,6 +117,7 @@ struct Ui {
     shared: Arc<Shared>,
     id_value: isize,
     pw_value: isize,
+    set_pw: isize,
     status: isize,
     viewer_status: isize,
     remote_id: isize,
@@ -231,7 +235,7 @@ pub fn run() -> i32 {
             left: 0,
             top: 0,
             right: s(dpi, 780),
-            bottom: s(dpi, 384),
+            bottom: s(dpi, 418),
         };
         AdjustWindowRectExForDpi(&mut outer, style, 0, 0, dpi as u32);
         let width = outer.right - outer.left;
@@ -421,14 +425,32 @@ unsafe fn build(
         (280, 123, 94, 32),
         normal,
     );
-    let status = m.make("STATIC", "", 0, 0, 0, (28, 164, 240, 52), small);
+    let set_pw = m.make(
+        "EDIT",
+        "",
+        ES_AUTOHSCROLL | tab,
+        WS_EX_CLIENTEDGE_BIT,
+        ID_SET_PW_EDIT,
+        (28, 160, 240, 28),
+        mono,
+    );
+    m.make(
+        "BUTTON",
+        "Set password",
+        tab | BS_OWNERDRAW,
+        0,
+        ID_SET_PW,
+        (280, 160, 94, 28),
+        normal,
+    );
+    let status = m.make("STATIC", "", 0, 0, 0, (28, 198, 240, 52), small);
     let disconnect_now = m.make(
         "BUTTON",
         "Disconnect now",
         tab | BS_OWNERDRAW,
         0,
         ID_DISCONNECT_NOW,
-        (278, 166, 96, 26),
+        (278, 200, 96, 26),
         normal,
     );
     let switch_control = m.make(
@@ -437,7 +459,7 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_SWITCH_CONTROL,
-        (278, 194, 96, 26),
+        (278, 228, 96, 26),
         normal,
     );
     let autostart = m.make(
@@ -446,7 +468,7 @@ unsafe fn build(
         BS_AUTOCHECKBOX | tab,
         0,
         ID_AUTOSTART,
-        (28, 224, 346, 22),
+        (28, 258, 346, 22),
         normal,
     );
     let unattended = m.make(
@@ -455,7 +477,7 @@ unsafe fn build(
         BS_AUTOCHECKBOX | tab,
         0,
         ID_UNATTENDED,
-        (28, 248, 346, 22),
+        (28, 282, 346, 22),
         normal,
     );
     let one_time = m.make(
@@ -464,7 +486,7 @@ unsafe fn build(
         BS_AUTOCHECKBOX | tab,
         0,
         ID_ONE_TIME,
-        (28, 272, 346, 22),
+        (28, 306, 346, 22),
         normal,
     );
     labels.push(m.make(
@@ -473,7 +495,7 @@ unsafe fn build(
         0,
         0,
         0,
-        (28, 298, 346, 32),
+        (28, 332, 346, 32),
         small,
     ));
 
@@ -540,14 +562,14 @@ unsafe fn build(
     ));
 
     // Footer: the server.
-    labels.push(m.make("STATIC", "Server", 0, 0, 0, (12, 350, 52, 18), small));
+    labels.push(m.make("STATIC", "Server", 0, 0, 0, (12, 384, 52, 18), small));
     let hub = m.make(
         "EDIT",
         "",
         ES_AUTOHSCROLL | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_HUB,
-        (66, 344, 402, 28),
+        (66, 378, 402, 28),
         normal,
     );
     m.make(
@@ -556,7 +578,7 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_SAVE_HUB,
-        (476, 343, 90, 30),
+        (476, 377, 90, 30),
         normal,
     );
 
@@ -566,12 +588,15 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_CAMERA,
-        (576, 343, 192, 30),
+        (576, 377, 192, 30),
         normal,
     );
 
     SendMessageW(remote_id as HWND, EM_SETLIMITTEXT, 15, 0);
     SendMessageW(remote_pw as HWND, EM_SETLIMITTEXT, 20, 0);
+    SendMessageW(set_pw as HWND, EM_SETLIMITTEXT, 20, 0);
+    let cue = wide("Or choose your own (12 chars, no 0/1/O/I)");
+    SendMessageW(set_pw as HWND, EM_SETCUEBANNER, 0, cue.as_ptr() as isize);
     set_text(hub, &shared.snapshot().hub);
     if let Some((id, password)) = store::remembered_peer() {
         set_text(remote_id, &id);
@@ -583,6 +608,7 @@ unsafe fn build(
         shared,
         id_value,
         pw_value,
+        set_pw,
         status,
         viewer_status,
         remote_id,
@@ -813,6 +839,26 @@ unsafe fn on_command(window: HWND, id: usize) {
                 .shared
                 .update(|v| v.notice = format!("Could not change the password: {error:#}")),
         },
+        ID_SET_PW => {
+            let typed = get_text(ui.set_pw);
+            match password::normalize(&typed) {
+                Some(chosen) => match store::set_password(&chosen) {
+                    Ok(()) => ui.shared.update(|v| {
+                        v.password = chosen;
+                        v.notice = "Password set. It stays this way until you change it.".into();
+                    }),
+                    Err(error) => ui
+                        .shared
+                        .update(|v| v.notice = format!("Could not set the password: {error:#}")),
+                },
+                None => ui.shared.update(|v| {
+                    v.notice =
+                        "Password must be 12 characters: letters and digits, no 0, 1, O or I."
+                            .into();
+                }),
+            }
+            set_text(ui.set_pw, "");
+        }
         ID_CAMERA => {
             let shared = ui.shared.clone();
             shared.update(|v| {
