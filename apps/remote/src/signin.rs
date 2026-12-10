@@ -31,8 +31,10 @@ const ID_CODE: usize = 304;
 const ID_GO: usize = 305;
 const ID_SIGN_OUT: usize = 306;
 const ID_ENROLL: usize = 307;
+const ID_LIST_DEVICES: usize = 308;
 const WM_SIGNIN_DONE: u32 = WM_APP + 1;
 const WM_ENROLL_DONE: u32 = WM_APP + 2;
+const WM_LIST_DONE: u32 = WM_APP + 3;
 
 struct Controls {
     window: isize,
@@ -44,6 +46,7 @@ struct Controls {
     go: isize,
     sign_out: isize,
     enroll: isize,
+    list_devices: isize,
     status: isize,
 }
 
@@ -104,7 +107,7 @@ fn run() {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             340,
-            340,
+            380,
             ptr::null_mut(),
             ptr::null_mut(),
             instance,
@@ -219,15 +222,27 @@ unsafe fn build(window: HWND) {
         208,
         28,
     );
-    let status = make("STATIC", "", 0, 0, 12, 236, 300, 90);
+    let list_devices = make(
+        "BUTTON",
+        "List my devices",
+        WS_TABSTOP_BIT,
+        ID_LIST_DEVICES,
+        12,
+        234,
+        208,
+        28,
+    );
+    let status = make("STATIC", "", 0, 0, 12, 270, 300, 100);
     ShowWindow(sign_out as HWND, SW_HIDE);
     ShowWindow(enroll as HWND, SW_HIDE);
+    ShowWindow(list_devices as HWND, SW_HIDE);
     let mut status_text = String::new();
     if let Some(session) = store::account_session() {
         set_text(email, &session.email);
         status_text = format!("Signed in as {}.", session.email);
         ShowWindow(sign_out as HWND, SW_SHOW);
         ShowWindow(enroll as HWND, SW_SHOW);
+        ShowWindow(list_devices as HWND, SW_SHOW);
     }
     if let Some((_, fingerprint)) = store::device_enrollment() {
         status_text.push_str(&format!("\nThis computer is enrolled ({fingerprint})."));
@@ -243,6 +258,7 @@ unsafe fn build(window: HWND) {
         go,
         sign_out,
         enroll,
+        list_devices,
         status,
     });
 }
@@ -315,6 +331,7 @@ unsafe extern "system" fn window_proc(
                 if !awaiting && store::account_session().is_some() {
                     ShowWindow(controls.sign_out as HWND, SW_SHOW);
                     ShowWindow(controls.enroll as HWND, SW_SHOW);
+                    ShowWindow(controls.list_devices as HWND, SW_SHOW);
                 }
             }
         }
@@ -325,6 +342,7 @@ unsafe extern "system" fn window_proc(
                 set_text(controls.status, "Signed out.");
                 ShowWindow(controls.sign_out as HWND, SW_HIDE);
                 ShowWindow(controls.enroll as HWND, SW_HIDE);
+                ShowWindow(controls.list_devices as HWND, SW_HIDE);
             }
         }
         WM_COMMAND if wparam & 0xffff == ID_ENROLL => {
@@ -349,6 +367,30 @@ unsafe extern "system" fn window_proc(
             if let Some(controls) = CONTROLS.get() {
                 set_text(controls.status, &RESULT_TEXT.lock().unwrap());
                 EnableWindow(controls.enroll as HWND, 1);
+            }
+        }
+        WM_COMMAND if wparam & 0xffff == ID_LIST_DEVICES => {
+            if let Some(controls) = CONTROLS.get() {
+                EnableWindow(controls.list_devices as HWND, 0);
+                set_text(controls.status, "Loading devices...");
+                let base = get_text(controls.server);
+                let window = controls.window;
+                thread::spawn(move || {
+                    let text = match account::list_devices(&base) {
+                        Ok(devices) => account::describe_devices(&devices),
+                        Err(error) => format!("{error:#}"),
+                    };
+                    *RESULT_TEXT.lock().unwrap() = text;
+                    // SAFETY: posting to a window handle is thread-safe; a stale handle
+                    // fails harmlessly.
+                    unsafe { PostMessageW(window as HWND, WM_LIST_DONE, 0, 0) };
+                });
+            }
+        }
+        WM_LIST_DONE => {
+            if let Some(controls) = CONTROLS.get() {
+                set_text(controls.status, &RESULT_TEXT.lock().unwrap());
+                EnableWindow(controls.list_devices as HWND, 1);
             }
         }
         WM_CLOSE => {
