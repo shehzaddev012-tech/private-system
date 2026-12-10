@@ -5,6 +5,8 @@
 #[cfg(windows)]
 mod camera;
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod screen;

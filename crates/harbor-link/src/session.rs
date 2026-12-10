@@ -41,6 +41,8 @@ pub enum HostMessage {
         /// Screen quality step, 0 = best.
         level: u8,
     },
+    /// Text just copied at the host, so the viewer can paste it too.
+    Clipboard(String),
 }
 
 /// Viewer to host.
@@ -56,6 +58,8 @@ pub enum ViewerMessage {
     WantSound(bool),
     /// The viewer turned their camera off.
     CameraOff,
+    /// Text just copied at the viewer, so the host can paste it too.
+    Clipboard(String),
 }
 
 const ANSWER: u8 = 0x10;
@@ -66,15 +70,19 @@ const CURSOR_CACHED: u8 = 0x14;
 const AUDIO: u8 = 0x15;
 const NOTICE: u8 = 0x16;
 const STATS: u8 = 0x17;
+const HOST_CLIPBOARD: u8 = 0x18;
 
 const INPUT: u8 = 0x01;
 const MIC: u8 = 0x02;
 const CAMERA: u8 = 0x03;
 const WANT_SOUND: u8 = 0x04;
 const CAMERA_OFF: u8 = 0x05;
+const VIEWER_CLIPBOARD: u8 = 0x06;
 
 /// Largest pointer image accepted (pixels per side).
 pub const MAX_CURSOR_SIDE: u16 = 128;
+/// Longest clipboard text accepted either way, in bytes.
+pub const MAX_CLIPBOARD: usize = 256 * 1024;
 
 fn u16_at(data: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([data[at], data[at + 1]])
@@ -132,6 +140,7 @@ impl HostMessage {
                 out.push(*level);
                 out
             }
+            Self::Clipboard(text) => [&[HOST_CLIPBOARD][..], text.as_bytes()].concat(),
         }
     }
 
@@ -184,6 +193,9 @@ impl HostMessage {
                 rtt_ms: u16_at(body, 4),
                 level: body[6],
             },
+            HOST_CLIPBOARD if body.len() <= MAX_CLIPBOARD => {
+                Self::Clipboard(String::from_utf8_lossy(body).into_owned())
+            }
             _ => bail!("unknown message from the host"),
         })
     }
@@ -207,6 +219,7 @@ impl ViewerMessage {
             Self::Camera(data) => [&[CAMERA][..], data].concat(),
             Self::WantSound(on) => vec![WANT_SOUND, u8::from(*on)],
             Self::CameraOff => vec![CAMERA_OFF],
+            Self::Clipboard(text) => [&[VIEWER_CLIPBOARD][..], text.as_bytes()].concat(),
         }
     }
 
@@ -221,6 +234,9 @@ impl ViewerMessage {
             CAMERA if !body.is_empty() => Self::Camera(body.to_vec()),
             WANT_SOUND if body.len() == 1 => Self::WantSound(body[0] == 1),
             CAMERA_OFF if body.is_empty() => Self::CameraOff,
+            VIEWER_CLIPBOARD if body.len() <= MAX_CLIPBOARD => {
+                Self::Clipboard(String::from_utf8_lossy(body).into_owned())
+            }
             _ => bail!("unknown message from the viewer"),
         })
     }
@@ -257,6 +273,7 @@ mod tests {
                 rtt_ms: 120,
                 level: 2,
             },
+            HostMessage::Clipboard("copied at the host".into()),
         ] {
             assert_eq!(HostMessage::decode(&message.encode()).unwrap(), message);
         }
@@ -272,6 +289,7 @@ mod tests {
             ViewerMessage::Camera(vec![0xFF, 0xD8]),
             ViewerMessage::WantSound(false),
             ViewerMessage::CameraOff,
+            ViewerMessage::Clipboard("copied at the viewer".into()),
         ] {
             assert_eq!(ViewerMessage::decode(&message.encode()).unwrap(), message);
         }
@@ -282,6 +300,10 @@ mod tests {
     fn malformed_messages_are_rejected() {
         assert!(HostMessage::decode(&[]).is_err());
         assert!(HostMessage::decode(&[CURSOR, 0, 0]).is_err());
+        assert!(HostMessage::decode(
+            &[[HOST_CLIPBOARD].as_slice(), &vec![b'x'; MAX_CLIPBOARD + 1]].concat()
+        )
+        .is_err());
         // Pointer image claiming 200x200.
         let mut shape = vec![CURSOR_SHAPE, 0, 0, 0, 1, 0, 200, 0, 200, 0, 0, 0, 0];
         shape.extend(vec![0; 200 * 200 * 4]);

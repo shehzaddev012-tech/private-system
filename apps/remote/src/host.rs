@@ -74,6 +74,8 @@ struct SessionEntry {
     id: u64,
     peer: String,
     over: Arc<AtomicBool>,
+    /// `None` only in tests that do not open a real connection.
+    sender: Option<Sender>,
 }
 
 static SESSIONS: Mutex<Vec<SessionEntry>> = Mutex::new(Vec::new());
@@ -109,6 +111,16 @@ pub fn connected_viewers() -> Vec<(u64, String, bool)> {
 /// Only the person at this computer can do this, from the main window.
 pub fn give_control(id: u64) {
     *CONTROLLER.lock().unwrap() = Some(id);
+}
+
+/// Send clipboard text just copied at this computer to every connected viewer.
+fn broadcast_clipboard(text: String) {
+    let message = HostMessage::Clipboard(text);
+    for entry in SESSIONS.lock().unwrap().iter() {
+        if let Some(sender) = &entry.sender {
+            let _ = post(sender, message.clone());
+        }
+    }
 }
 
 static FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -313,6 +325,7 @@ fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream, peer: &s
         id,
         peer: peer.to_string(),
         over: over.clone(),
+        sender: Some(sender.clone()),
     });
     // The first viewer gets the mouse and keyboard so the common case (one viewer) just
     // works; with more than one, the person at this computer can hand control to any of
@@ -750,7 +763,8 @@ impl Media {
                     camera.push_frame(64, 36, &[0, 0, 0, 255].repeat(64 * 36));
                 }
             }
-            ViewerMessage::Input(_) => {}
+            // Intercepted in `input_loop` before it reaches here.
+            ViewerMessage::Input(_) | ViewerMessage::Clipboard(_) => {}
         }
     }
 }
@@ -773,6 +787,14 @@ fn input_loop(
         };
         let input = match message {
             ViewerMessage::Input(input) => input,
+            // Treated like input: only the viewer in control may change what is on the
+            // clipboard here.
+            ViewerMessage::Clipboard(text) => {
+                if *CONTROLLER.lock().unwrap() == Some(id) {
+                    crate::clipboard::write_text(&text);
+                }
+                continue;
+            }
             other => {
                 media.message(other);
                 continue;
@@ -969,6 +991,7 @@ fn session_monitor(ready: mpsc::Sender<bool>) {
             return;
         }
         RegisterHotKey(window, HOTKEY_ID, MOD_CONTROL | MOD_ALT, u32::from(VK_F12));
+        crate::clipboard::watch(window);
         let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0);
         let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0);
         // Without the hooks local priority cannot be guaranteed, so no session may start.
@@ -994,6 +1017,12 @@ unsafe extern "system" fn monitor_proc(
             request_disconnect();
             0
         }
+        WM_CLIPBOARDUPDATE => {
+            if let Some(text) = crate::clipboard::changed_locally() {
+                broadcast_clipboard(text);
+            }
+            0
+        }
         _ => DefWindowProcW(window, message, wparam, lparam),
     }
 }
@@ -1017,6 +1046,7 @@ mod tests {
             id,
             peer: "1.2.3.4".into(),
             over: over.clone(),
+            sender: None,
         }
     }
 
@@ -1072,5 +1102,15 @@ mod tests {
         );
         SESSIONS.lock().unwrap().clear();
         *CONTROLLER.lock().unwrap() = None;
+    }
+
+    /// Broadcasting never panics when a registered session has no sender (as in these
+    /// tests); in production every real session always has one.
+    #[test]
+    fn broadcast_clipboard_skips_senderless_sessions() {
+        let over = Arc::new(AtomicBool::new(false));
+        SESSIONS.lock().unwrap().push(entry(20, &over));
+        broadcast_clipboard("copied".into());
+        SESSIONS.lock().unwrap().clear();
     }
 }

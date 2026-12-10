@@ -35,7 +35,10 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::screen::{self, Image};
+use crate::{
+    clipboard,
+    screen::{self, Image},
+};
 
 const WM_FRAME: u32 = WM_APP + 1;
 const WM_ENDED: u32 = WM_APP + 2;
@@ -297,6 +300,7 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
                         player.push(&packet);
                     }
                 }
+                HostMessage::Clipboard(text) => clipboard::write_text(&text),
                 HostMessage::Answer(_) => {}
             }
         }
@@ -343,6 +347,7 @@ fn create_window(title_text: &str) -> Result<HWND> {
             ptr::null(),
         );
         ensure!(!window.is_null(), "could not open the viewer window");
+        clipboard::watch(window);
         Ok(window)
     }
 }
@@ -807,6 +812,11 @@ unsafe extern "system" fn window_proc(
         }
         WM_CURSOR_MOVED => {
             InvalidateRect(window, ptr::null(), 0);
+        }
+        WM_CLIPBOARDUPDATE => {
+            if let Some(text) = clipboard::changed_locally() {
+                send_message(ViewerMessage::Clipboard(text));
+            }
         }
         WM_ERASEBKGND => return 1,
         WM_FRAME | WM_SIZE => {
