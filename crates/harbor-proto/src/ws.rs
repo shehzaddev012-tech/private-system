@@ -1,8 +1,10 @@
 //! Device WebSocket channel between a host and the control plane.
 //!
-//! Session-related messages (offer/accept, signalling, kill) are added in
-//! Phase 2; this module currently covers authentication, hello, heartbeat,
-//! policy distribution and revocation.
+//! Covers authentication, hello, heartbeat, policy distribution, revocation, and
+//! requesting/answering a session: the control plane pushes `SessionRequest` to ask the
+//! host to connect someone, and the host answers with `SessionAnswer`, handing over the
+//! existing hub ID and password for that session rather than relaying the connection
+//! itself.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -56,6 +58,14 @@ pub enum DeviceServerMessage {
         /// New policy.
         policy: DevicePolicy,
     },
+    /// Someone with access wants to connect; show the person at this computer a consent
+    /// prompt and answer with `session_answer`.
+    SessionRequest {
+        /// Matches the session row created for this request.
+        session_id: Uuid,
+        /// Display name or email of the person asking, for the consent prompt.
+        requested_by: String,
+    },
     /// The device has been revoked. The host must wipe its credentials and stop.
     Revoked {
         /// Human-readable reason.
@@ -104,6 +114,18 @@ pub enum DeviceClientMessage {
         /// Free-form statistics.
         stats: Value,
     },
+    /// Answer to a `session_request`: whether the person at this computer allowed it,
+    /// and (only if so) how the viewer can reach it through the existing hub.
+    SessionAnswer {
+        /// From the matching `session_request`.
+        session_id: Uuid,
+        /// Allowed or declined.
+        accept: bool,
+        /// This host's current hub ID, if accepted.
+        hub_id: Option<String>,
+        /// This host's current hub password, if accepted.
+        hub_password: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -133,5 +155,32 @@ mod tests {
         assert_eq!(j["signature"], "AQI");
         let back: DeviceClientMessage = serde_json::from_value(j).unwrap();
         assert_eq!(back, m);
+    }
+
+    #[test]
+    fn session_messages_roundtrip() {
+        let request = DeviceServerMessage::SessionRequest {
+            session_id: Uuid::nil(),
+            requested_by: "dev@example.com".into(),
+        };
+        let j = serde_json::to_value(&request).unwrap();
+        assert_eq!(j["type"], "session_request");
+        assert_eq!(
+            serde_json::from_value::<DeviceServerMessage>(j).unwrap(),
+            request
+        );
+
+        let answer = DeviceClientMessage::SessionAnswer {
+            session_id: Uuid::nil(),
+            accept: true,
+            hub_id: Some("123456789".into()),
+            hub_password: Some("ABCDEFGHJKLM".into()),
+        };
+        let j = serde_json::to_value(&answer).unwrap();
+        assert_eq!(j["type"], "session_answer");
+        assert_eq!(
+            serde_json::from_value::<DeviceClientMessage>(j).unwrap(),
+            answer
+        );
     }
 }

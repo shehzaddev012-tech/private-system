@@ -443,6 +443,18 @@ pub struct EnrollResponse {
     pub ws_url: String,
 }
 
+/// `POST /devices/{id}/sessions`. The host is asked to allow this before it returns.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct RequestSessionResponse {
+    /// Whether the person at the device allowed it.
+    pub accepted: bool,
+    /// The device's current hub ID, if allowed.
+    pub hub_id: Option<String>,
+    /// The device's current hub password, if allowed.
+    pub hub_password: Option<String>,
+}
+
 /// Host device.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]

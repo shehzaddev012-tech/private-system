@@ -18,7 +18,7 @@ use harbor_proto::{
     Key32, PROTOCOL_VERSION,
 };
 use time::OffsetDateTime;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{
@@ -107,6 +107,54 @@ impl Registry {
             .keys()
             .copied()
             .collect()
+    }
+}
+
+/// The host's answer to a pushed `SessionRequest`.
+#[derive(Clone, Debug)]
+pub struct SessionOutcome {
+    pub accept: bool,
+    pub hub_id: Option<String>,
+    pub hub_password: Option<String>,
+}
+
+/// Callers waiting for a host to answer a session request, keyed by session id.
+#[derive(Default)]
+pub struct PendingSessions {
+    inner: Mutex<HashMap<Uuid, oneshot::Sender<SessionOutcome>>>,
+}
+
+impl PendingSessions {
+    /// Start waiting for the answer to `session_id`.
+    pub fn wait_for(&self, session_id: Uuid) -> oneshot::Receiver<SessionOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.inner
+            .lock()
+            .expect("pending sessions lock")
+            .insert(session_id, tx);
+        rx
+    }
+
+    /// Deliver the host's answer, if anyone is still waiting for it. Returns `false` if
+    /// nobody was (the request already timed out, or this is a stray duplicate).
+    pub fn complete(&self, session_id: Uuid, outcome: SessionOutcome) -> bool {
+        match self
+            .inner
+            .lock()
+            .expect("pending sessions lock")
+            .remove(&session_id)
+        {
+            Some(tx) => tx.send(outcome).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Stop waiting (after a timeout), so a late answer has nothing to deliver to.
+    pub fn cancel(&self, session_id: Uuid) {
+        self.inner
+            .lock()
+            .expect("pending sessions lock")
+            .remove(&session_id);
     }
 }
 
@@ -308,6 +356,9 @@ async fn handle(socket: WebSocket, state: AppState, ctx: ReqCtx) -> anyhow::Resu
                 Ok(Some(DeviceClientMessage::Heartbeat { .. })) => {
                     state.store.set(&presence_key(device.id), Vec::new(), ttl).await;
                     db::devices::touch(&state.db, device.id, None, None).await?;
+                }
+                Ok(Some(DeviceClientMessage::SessionAnswer { session_id, accept, hub_id, hub_password })) => {
+                    state.pending_sessions.complete(session_id, SessionOutcome { accept, hub_id, hub_password });
                 }
                 Ok(Some(DeviceClientMessage::Auth { .. })) => {
                     send(&mut sink, &DeviceServerMessage::Error { code: "already_authenticated".into(), message: "auth sent twice".into() }).await?;

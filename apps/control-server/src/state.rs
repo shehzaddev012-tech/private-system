@@ -14,7 +14,7 @@ use crate::{
     config::Config,
     keys::KeyRing,
     store::{MemoryStore, Store},
-    ws::device::Registry,
+    ws::device::{PendingSessions, Registry},
 };
 
 /// How long a request waits for a hashing slot before answering 503.
@@ -38,6 +38,8 @@ pub struct Inner {
     pub store: Arc<dyn Store>,
     /// Connected devices.
     pub devices: Registry,
+    /// Callers waiting on a host's answer to a session request.
+    pub pending_sessions: PendingSessions,
     /// Process start, for uptime.
     pub started_at: Instant,
 }
@@ -57,6 +59,7 @@ impl AppState {
             passwords,
             store: Arc::new(MemoryStore::new()),
             devices: Registry::default(),
+            pending_sessions: PendingSessions::default(),
             started_at: Instant::now(),
         })))
     }

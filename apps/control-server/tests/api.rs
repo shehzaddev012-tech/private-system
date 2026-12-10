@@ -559,6 +559,136 @@ async fn device_channel_challenge_presence_policy_push_and_revocation() {
     );
 }
 
+/// An admin's session request is pushed to the online host, which answers with the
+/// hub ID and password the caller gets back; the device can also decline.
+#[tokio::test]
+async fn session_request_is_pushed_and_answered() {
+    let app = TestApp::spawn().await;
+    let (admin, _, _) = app.admin_session().await;
+    let tok = body_json(
+        admin
+            .post(&app, "/devices/enrollment-tokens", &json!({}))
+            .await,
+    )
+    .await;
+    let host = Identity::generate();
+    let enrolled = body_json(app.post_json("/devices/enroll", &json!({ "token": tok["token"], "keys": host.public(), "hw_info": {}, "agent_version": "0.1.0" })).await).await;
+    let device_id: uuid::Uuid = serde_json::from_value(enrolled["device_id"].clone()).unwrap();
+
+    // A request against an offline device is refused right away. (Distinct bodies:
+    // the client-signature replay guard treats same path + same body + same second
+    // as the same request, which two of these legitimately-separate calls would be.)
+    assert_eq!(
+        admin
+            .post(
+                &app,
+                &format!("/devices/{device_id}/sessions"),
+                &json!({ "nonce": "offline-check" }),
+            )
+            .await
+            .status(),
+        409
+    );
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(app.ws_url("/ws/device"))
+        .await
+        .unwrap();
+    let Some(DeviceServerMessage::Challenge {
+        nonce, server_name, ..
+    }) = ws_recv(&mut ws).await
+    else {
+        panic!("expected challenge")
+    };
+    let ts = time::OffsetDateTime::now_utc().unix_timestamp();
+    let sig = host.sign(&device_challenge_message(&nonce, &server_name, ts));
+    ws_send(
+        &mut ws,
+        &DeviceClientMessage::Auth {
+            device_id,
+            timestamp: ts,
+            signature: sig.to_vec(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        ws_recv(&mut ws).await,
+        Some(DeviceServerMessage::AuthOk { .. })
+    ));
+
+    // Accepted: the caller gets back the hub ID and password the host answers with.
+    let session_path = format!("/devices/{device_id}/sessions");
+    let empty = json!({ "nonce": "accept" });
+    let request = admin.post(&app, &session_path, &empty);
+    let answer = async {
+        ws_send(
+            &mut ws,
+            &DeviceClientMessage::Heartbeat {
+                active_sessions: 0,
+                stats: json!({}),
+            },
+        )
+        .await;
+        let Some(DeviceServerMessage::SessionRequest {
+            session_id,
+            requested_by,
+        }) = ws_recv(&mut ws).await
+        else {
+            panic!("expected session_request")
+        };
+        assert_eq!(requested_by, "Admin");
+        ws_send(
+            &mut ws,
+            &DeviceClientMessage::SessionAnswer {
+                session_id,
+                accept: true,
+                hub_id: Some("123456789".into()),
+                hub_password: Some("ABCDEFGHJKLM".into()),
+            },
+        )
+        .await;
+    };
+    let (response, ()) = tokio::join!(request, answer);
+    assert_eq!(response.status(), 200);
+    let body = body_json(response).await;
+    assert_eq!(body["accepted"], true);
+    assert_eq!(body["hub_id"], "123456789");
+    assert_eq!(body["hub_password"], "ABCDEFGHJKLM");
+
+    // Declined: no hub details come back.
+    let session_path = format!("/devices/{device_id}/sessions");
+    let empty = json!({ "nonce": "decline" });
+    let request = admin.post(&app, &session_path, &empty);
+    let answer = async {
+        ws_send(
+            &mut ws,
+            &DeviceClientMessage::Heartbeat {
+                active_sessions: 0,
+                stats: json!({}),
+            },
+        )
+        .await;
+        let Some(DeviceServerMessage::SessionRequest { session_id, .. }) = ws_recv(&mut ws).await
+        else {
+            panic!("expected session_request")
+        };
+        ws_send(
+            &mut ws,
+            &DeviceClientMessage::SessionAnswer {
+                session_id,
+                accept: false,
+                hub_id: None,
+                hub_password: None,
+            },
+        )
+        .await;
+    };
+    let (response, ()) = tokio::join!(request, answer);
+    assert_eq!(response.status(), 200);
+    let body = body_json(response).await;
+    assert_eq!(body["accepted"], false);
+    assert!(body["hub_id"].is_null());
+}
+
 #[tokio::test]
 async fn device_goes_offline_when_heartbeats_stop() {
     let app = TestApp::spawn().await;

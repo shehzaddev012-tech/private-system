@@ -1,4 +1,7 @@
-//! Host device registry: enrolment tokens, enrolment, listing, policy, revocation.
+//! Host device registry: enrolment tokens, enrolment, listing, policy, revocation,
+//! session requests.
+
+use std::time::Duration;
 
 use axum::{
     extract::{Path, Query, State},
@@ -8,8 +11,8 @@ use axum::{
 use harbor_proto::{
     api::{
         ApiErrorBody, CreateEnrollmentTokenRequest, DeviceDto, DeviceStatus, EnrollRequest,
-        EnrollResponse, EnrollmentTokenResponse, ListDevicesQuery, Severity, UpdateDeviceRequest,
-        UserRole,
+        EnrollResponse, EnrollmentTokenResponse, ListDevicesQuery, RequestSessionResponse,
+        Severity, UpdateDeviceRequest, UserRole,
     },
     ws::DeviceServerMessage,
 };
@@ -195,6 +198,92 @@ pub async fn get(
     }
     let online = ws::device::is_online(&state, row.id).await;
     Ok(Json(row.into_dto(online, a.features, a.may_control)))
+}
+
+/// How long a session request waits for the host to answer before giving up.
+const SESSION_ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Ask to connect to a device. Pushes a consent prompt to the host over its device
+/// channel and waits for the answer: accepted gives back the device's current hub ID
+/// and password (an existing viewer can connect with those exactly as if it had been
+/// typed in by hand); declined, offline or no answer in time are all errors.
+#[utoipa::path(post, path = "/devices/{id}/sessions", tag = "devices", params(("id" = Uuid, Path)), security(("bearer" = [])),
+    responses((status = 200, body = RequestSessionResponse), (status = 404, body = ApiErrorBody), (status = 409, body = ApiErrorBody)))]
+pub async fn request_session(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ctx: ReqCtx,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<RequestSessionResponse>> {
+    let row = db::devices::find(&state.db, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("device"))?;
+    let a = authz::access_for(&state.db, &user.user, &row).await?;
+    if !a.can_view() {
+        return Err(ApiError::not_found("device"));
+    }
+    if !ws::device::is_online(&state, row.id).await {
+        return Err(ApiError::conflict(
+            "device_offline",
+            "the device is not connected right now",
+        ));
+    }
+
+    let session_id = db::sessions::create(&state.db, row.id, user.user.id).await?;
+    let rx = state.pending_sessions.wait_for(session_id);
+    let pushed = state.devices.send(
+        row.id,
+        DeviceServerMessage::SessionRequest {
+            session_id,
+            requested_by: user.user.display_name.clone(),
+        },
+    );
+    if !pushed {
+        state.pending_sessions.cancel(session_id);
+        db::sessions::mark_ended(&state.db, session_id, "offline").await?;
+        return Err(ApiError::conflict(
+            "device_offline",
+            "the device is not connected right now",
+        ));
+    }
+    audit::record(
+        &state.db,
+        Entry::user(user.user.id, "session.requested")
+            .target("session", session_id)
+            .ip(ctx.ip)
+            .request_id(ctx.request_id),
+    )
+    .await?;
+
+    let outcome = match tokio::time::timeout(SESSION_ANSWER_TIMEOUT, rx).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_)) => {
+            db::sessions::mark_ended(&state.db, session_id, "disconnected").await?;
+            return Err(ApiError::conflict(
+                "no_answer",
+                "the connection to the device was lost before it answered",
+            ));
+        }
+        Err(_) => {
+            state.pending_sessions.cancel(session_id);
+            db::sessions::mark_ended(&state.db, session_id, "timeout").await?;
+            return Err(ApiError::conflict(
+                "no_answer",
+                "the device did not answer in time",
+            ));
+        }
+    };
+
+    if outcome.accept {
+        db::sessions::mark_active(&state.db, session_id).await?;
+    } else {
+        db::sessions::mark_ended(&state.db, session_id, "declined").await?;
+    }
+    Ok(Json(RequestSessionResponse {
+        accepted: outcome.accept,
+        hub_id: outcome.hub_id,
+        hub_password: outcome.hub_password,
+    }))
 }
 
 /// Rename, regroup or set policy. Policy changes are pushed to a connected host immediately.

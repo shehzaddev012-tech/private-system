@@ -11,6 +11,7 @@ pub mod groups;
 pub mod invites;
 pub mod privileges;
 pub mod refresh_tokens;
+pub mod sessions;
 pub mod stats;
 pub mod users;
 
