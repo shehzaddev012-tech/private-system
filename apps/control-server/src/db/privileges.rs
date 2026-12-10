@@ -22,6 +22,7 @@ pub const READ_WRITE: &[&str] = &[
     "device_groups",
     "devices",
     "enrollment_tokens",
+    "connect_codes",
     "grants",
     "sessions",
     "session_participants",

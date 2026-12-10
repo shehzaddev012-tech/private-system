@@ -84,6 +84,8 @@ pub fn router(state: AppState) -> Router {
         .routes(routes!(devices::create_enrollment_token))
         .routes(routes!(devices::get, devices::update, devices::revoke))
         .routes(routes!(devices::request_session))
+        .routes(routes!(devices::create_connect_code))
+        .routes(routes!(devices::redeem_connect_code))
         .routes(routes!(groups::list, groups::create))
         .routes(routes!(groups::update, groups::delete))
         .routes(routes!(grants::list, grants::create))

@@ -49,10 +49,15 @@ const ID_ENROLL: usize = 307;
 const ID_REFRESH_DEVICES: usize = 308;
 const ID_DEVICE_LIST: usize = 309;
 const ID_CONNECT: usize = 310;
+const ID_SHARE_CODE: usize = 311;
+const ID_REDEEM_CODE_FIELD: usize = 312;
+const ID_REDEEM: usize = 313;
 const WM_SIGNIN_DONE: u32 = WM_APP + 1;
 const WM_ENROLL_DONE: u32 = WM_APP + 2;
 const WM_LIST_DONE: u32 = WM_APP + 3;
 const WM_CONNECT_DONE: u32 = WM_APP + 4;
+const WM_SHARE_DONE: u32 = WM_APP + 5;
+const WM_REDEEM_DONE: u32 = WM_APP + 6;
 
 struct Controls {
     window: isize,
@@ -67,12 +72,25 @@ struct Controls {
     refresh_devices: isize,
     device_list: isize,
     connect: isize,
+    share_code: isize,
+    redeem_code_field: isize,
+    redeem: isize,
     status: isize,
 }
 
 static CONTROLS: OnceLock<Controls> = OnceLock::new();
-/// Set once sign-in needs the authenticator code, so the next click sends it.
-static AWAITING_CODE: AtomicBool = AtomicBool::new(false);
+
+/// Where sign-in currently stands, so the next click on Go does the right thing.
+enum SignInStage {
+    /// No authenticator step pending; a click signs in from scratch.
+    Normal,
+    /// The account already has an authenticator; a click verifies the typed code.
+    NeedsCode,
+    /// First sign-in for this account; a click confirms the authenticator just set up.
+    NeedsSetup { email: String, login_token: String },
+}
+
+static SIGNIN_STAGE: Mutex<SignInStage> = Mutex::new(SignInStage::Normal);
 static RESULT_TEXT: Mutex<String> = Mutex::new(String::new());
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// The devices from the last successful refresh, in the order shown in the list box, so
@@ -150,8 +168,8 @@ fn run() {
         let mut outer = RECT {
             left: 0,
             top: 0,
-            right: 360,
-            bottom: 560,
+            right: 380,
+            bottom: 630,
         };
         AdjustWindowRectExForDpi(&mut outer, style, 0, 0, dpi);
         let width = outer.right - outer.left;
@@ -196,7 +214,7 @@ unsafe fn build(window: HWND) {
         0,
         12,
         10,
-        320,
+        340,
         16,
     );
     let server = make(
@@ -206,7 +224,7 @@ unsafe fn build(window: HWND) {
         ID_SERVER,
         12,
         28,
-        320,
+        340,
         24,
     );
     make("STATIC", "Email", 0, 0, 12, 60, 320, 16);
@@ -217,7 +235,7 @@ unsafe fn build(window: HWND) {
         ID_EMAIL,
         12,
         78,
-        320,
+        340,
         24,
     );
     make("STATIC", "Password", 0, 0, 12, 110, 320, 16);
@@ -228,7 +246,7 @@ unsafe fn build(window: HWND) {
         ID_PASSWORD,
         12,
         128,
-        320,
+        340,
         24,
     );
     let code_label = make("STATIC", "Authenticator code", 0, 0, 12, 110, 320, 16);
@@ -239,7 +257,7 @@ unsafe fn build(window: HWND) {
         ID_CODE,
         12,
         128,
-        320,
+        340,
         24,
     );
     ShowWindow(code_label as HWND, SW_HIDE);
@@ -256,8 +274,10 @@ unsafe fn build(window: HWND) {
         28,
     );
 
-    // "This computer" -- make it reachable through the account.
-    make("STATIC", "This computer", 0, 0, 12, 206, 320, 16);
+    // "This computer" -- make it reachable through the account, or let someone else
+    // in without them needing a grant (Jump Desktop's "give remote access to someone
+    // else" + Connect Code).
+    make("STATIC", "This computer", 0, 0, 12, 206, 340, 16);
     let enroll = make(
         "BUTTON",
         "Add this computer to my account",
@@ -265,19 +285,30 @@ unsafe fn build(window: HWND) {
         ID_ENROLL,
         12,
         224,
-        320,
+        340,
+        28,
+    );
+    let share_code = make(
+        "BUTTON",
+        "Give remote access to someone else...",
+        WS_TABSTOP_BIT,
+        ID_SHARE_CODE,
+        12,
+        256,
+        340,
         28,
     );
 
-    // "Connect to another computer" -- pick one of the account's devices and connect.
+    // "Connect to another computer" -- pick one of the account's devices and connect,
+    // or redeem a connect code someone else gave you.
     make(
         "STATIC",
         "Connect to another computer",
         0,
         0,
         12,
-        264,
-        320,
+        296,
+        340,
         16,
     );
     let device_list = make(
@@ -286,9 +317,9 @@ unsafe fn build(window: HWND) {
         LBS_NOTIFY | WS_TABSTOP_BIT | WS_VSCROLL | WS_BORDER,
         ID_DEVICE_LIST,
         12,
-        282,
-        320,
-        130,
+        314,
+        340,
+        110,
     );
     let refresh_devices = make(
         "BUTTON",
@@ -296,7 +327,7 @@ unsafe fn build(window: HWND) {
         WS_TABSTOP_BIT,
         ID_REFRESH_DEVICES,
         12,
-        418,
+        430,
         100,
         28,
     );
@@ -306,20 +337,70 @@ unsafe fn build(window: HWND) {
         WS_TABSTOP_BIT,
         ID_CONNECT,
         120,
-        418,
-        212,
+        430,
+        232,
         28,
     );
-    let status = make("STATIC", "", 0, 0, 12, 454, 320, 90);
-    for control in [sign_out, enroll, refresh_devices, device_list, connect] {
+    make(
+        "STATIC",
+        "Or enter a connect code someone gave you",
+        0,
+        0,
+        12,
+        466,
+        340,
+        16,
+    );
+    let redeem_code_field = make(
+        "EDIT",
+        "",
+        ES_AUTOHSCROLL | WS_TABSTOP_BIT,
+        ID_REDEEM_CODE_FIELD,
+        12,
+        484,
+        140,
+        24,
+    );
+    let redeem = make(
+        "BUTTON",
+        "Redeem code",
+        WS_TABSTOP_BIT,
+        ID_REDEEM,
+        160,
+        484,
+        192,
+        28,
+    );
+    let status = make("STATIC", "", 0, 0, 12, 518, 340, 100);
+    for control in [
+        sign_out,
+        enroll,
+        share_code,
+        refresh_devices,
+        device_list,
+        connect,
+        redeem_code_field,
+        redeem,
+    ] {
         ShowWindow(control as HWND, SW_HIDE);
     }
     let mut status_text = String::new();
     if let Some(session) = store::account_session() {
         set_text(email, &session.email);
         status_text = format!("Signed in as {}.", session.email);
-        for control in [sign_out, enroll, refresh_devices, device_list, connect] {
+        for control in [
+            sign_out,
+            enroll,
+            refresh_devices,
+            device_list,
+            connect,
+            redeem_code_field,
+            redeem,
+        ] {
             ShowWindow(control as HWND, SW_SHOW);
+        }
+        if store::device_enrollment().is_some() {
+            ShowWindow(share_code as HWND, SW_SHOW);
         }
     }
     if let Some((_, fingerprint)) = store::device_enrollment() {
@@ -339,6 +420,9 @@ unsafe fn build(window: HWND) {
         refresh_devices,
         device_list,
         connect,
+        share_code,
+        redeem_code_field,
+        redeem,
         status,
     });
     if store::account_session().is_some() {
@@ -362,21 +446,50 @@ fn start_sign_in() {
     // SAFETY: a live child window.
     unsafe { EnableWindow(controls.go as HWND, 0) };
     let window = controls.window;
+    // If a first-time authenticator setup is pending, this click confirms it instead
+    // of signing in from scratch; extract what that needs before the lock is dropped.
+    let setup_target = match &*SIGNIN_STAGE.lock().unwrap() {
+        SignInStage::NeedsSetup { email, login_token } => {
+            Some((email.clone(), login_token.clone()))
+        }
+        _ => None,
+    };
     thread::spawn(move || {
-        let code = AWAITING_CODE
-            .load(Ordering::SeqCst)
-            .then_some(code.as_str());
-        let outcome = account::sign_in(&base, &email, &password, code);
-        let text = match outcome {
-            Ok(_) => {
-                AWAITING_CODE.store(false, Ordering::SeqCst);
-                format!("Signed in as {email}.")
+        let text = if let Some((setup_email, login_token)) = setup_target {
+            match account::confirm_totp_setup(&base, &setup_email, &login_token, &code) {
+                Ok(()) => {
+                    *SIGNIN_STAGE.lock().unwrap() = SignInStage::Normal;
+                    format!("Signed in as {setup_email}.")
+                }
+                Err(error) => format!("{error:#}"),
             }
-            Err(error) if error.to_string() == account::NEEDS_TOTP => {
-                AWAITING_CODE.store(true, Ordering::SeqCst);
-                "Enter the 6-digit code from your authenticator app.".to_string()
+        } else {
+            let totp = (!code.is_empty()).then_some(code.as_str());
+            match account::sign_in(&base, &email, &password, totp) {
+                Ok(account::SignInStep::Done) => {
+                    *SIGNIN_STAGE.lock().unwrap() = SignInStage::Normal;
+                    format!("Signed in as {email}.")
+                }
+                Ok(account::SignInStep::NeedsCode) => {
+                    *SIGNIN_STAGE.lock().unwrap() = SignInStage::NeedsCode;
+                    "Enter the 6-digit code from your authenticator app.".to_string()
+                }
+                Ok(account::SignInStep::NeedsSetup {
+                    login_token,
+                    secret_base32,
+                    otpauth_uri,
+                }) => {
+                    *SIGNIN_STAGE.lock().unwrap() = SignInStage::NeedsSetup {
+                        email: email.clone(),
+                        login_token,
+                    };
+                    format!(
+                        "First time signing in: add this to your authenticator app, then \
+                         enter the code it shows below.\n\nSecret: {secret_base32}\n\n{otpauth_uri}"
+                    )
+                }
+                Err(error) => format!("{error:#}"),
             }
-            Err(error) => format!("{error:#}"),
         };
         *RESULT_TEXT.lock().unwrap() = text;
         // SAFETY: posting to a window handle is thread-safe; a stale handle fails harmlessly.
@@ -493,7 +606,7 @@ unsafe extern "system" fn window_proc(
             if let Some(controls) = CONTROLS.get() {
                 set_text(controls.status, &RESULT_TEXT.lock().unwrap());
                 EnableWindow(controls.go as HWND, 1);
-                let awaiting = AWAITING_CODE.load(Ordering::SeqCst);
+                let awaiting = !matches!(*SIGNIN_STAGE.lock().unwrap(), SignInStage::Normal);
                 ShowWindow(
                     controls.password as HWND,
                     if awaiting { SW_HIDE } else { SW_SHOW },
@@ -506,6 +619,10 @@ unsafe extern "system" fn window_proc(
                     controls.code as HWND,
                     if awaiting { SW_SHOW } else { SW_HIDE },
                 );
+                set_text(
+                    controls.go,
+                    if awaiting { "Confirm code" } else { "Sign in" },
+                );
                 if !awaiting && store::account_session().is_some() {
                     for control in [
                         controls.sign_out,
@@ -513,8 +630,13 @@ unsafe extern "system" fn window_proc(
                         controls.refresh_devices,
                         controls.device_list,
                         controls.connect,
+                        controls.redeem_code_field,
+                        controls.redeem,
                     ] {
                         ShowWindow(control as HWND, SW_SHOW);
+                    }
+                    if store::device_enrollment().is_some() {
+                        ShowWindow(controls.share_code as HWND, SW_SHOW);
                     }
                     refresh_devices_async();
                 }
@@ -522,17 +644,26 @@ unsafe extern "system" fn window_proc(
         }
         WM_COMMAND if wparam & 0xffff == ID_SIGN_OUT => {
             let _ = store::forget_account_session();
+            *SIGNIN_STAGE.lock().unwrap() = SignInStage::Normal;
             if let Some(controls) = CONTROLS.get() {
                 set_text(controls.password, "");
+                set_text(controls.code, "");
+                ShowWindow(controls.password as HWND, SW_SHOW);
+                ShowWindow(controls.code_label as HWND, SW_HIDE);
+                ShowWindow(controls.code as HWND, SW_HIDE);
+                set_text(controls.go, "Sign in");
                 set_text(controls.status, "Signed out.");
                 SendMessageW(controls.device_list as HWND, LB_RESETCONTENT, 0, 0);
                 *DEVICES.lock().unwrap() = Vec::new();
                 for control in [
                     controls.sign_out,
                     controls.enroll,
+                    controls.share_code,
                     controls.refresh_devices,
                     controls.device_list,
                     controls.connect,
+                    controls.redeem_code_field,
+                    controls.redeem,
                 ] {
                     ShowWindow(control as HWND, SW_HIDE);
                 }
@@ -562,6 +693,91 @@ unsafe extern "system" fn window_proc(
             if let Some(controls) = CONTROLS.get() {
                 set_text(controls.status, &RESULT_TEXT.lock().unwrap());
                 EnableWindow(controls.enroll as HWND, 1);
+                if store::device_enrollment().is_some() {
+                    ShowWindow(controls.share_code as HWND, SW_SHOW);
+                }
+            }
+        }
+        WM_COMMAND if wparam & 0xffff == ID_SHARE_CODE => {
+            if let Some(controls) = CONTROLS.get() {
+                let Some((device_id, _)) = store::device_enrollment() else {
+                    set_text(controls.status, "Add this computer to your account first.");
+                    return 0;
+                };
+                EnableWindow(controls.share_code as HWND, 0);
+                set_text(controls.status, "Creating a connect code...");
+                let base = get_text(controls.server);
+                let window = controls.window;
+                thread::spawn(move || {
+                    let text = match uuid::Uuid::parse_str(&device_id)
+                        .map_err(|e| anyhow::anyhow!("bad stored device id: {e}"))
+                        .and_then(|id| account::create_connect_code(&base, &id))
+                    {
+                        Ok(response) => format!(
+                            "Connect code: {}\n\nGive this to the person you want to let in. It \
+                             expires at {}.",
+                            response.code, response.expires_at
+                        ),
+                        Err(error) => format!("{error:#}"),
+                    };
+                    *RESULT_TEXT.lock().unwrap() = text;
+                    // SAFETY: posting to a window handle is thread-safe; a stale handle
+                    // fails harmlessly.
+                    unsafe { PostMessageW(window as HWND, WM_SHARE_DONE, 0, 0) };
+                });
+            }
+        }
+        WM_SHARE_DONE => {
+            if let Some(controls) = CONTROLS.get() {
+                set_text(controls.status, &RESULT_TEXT.lock().unwrap());
+                EnableWindow(controls.share_code as HWND, 1);
+            }
+        }
+        WM_COMMAND if wparam & 0xffff == ID_REDEEM => {
+            if let Some(controls) = CONTROLS.get() {
+                let code = get_text(controls.redeem_code_field);
+                if code.trim().is_empty() {
+                    set_text(controls.status, "Type the connect code you were given.");
+                    return 0;
+                }
+                EnableWindow(controls.redeem as HWND, 0);
+                set_text(controls.status, "Redeeming the code...");
+                let base = get_text(controls.server);
+                let window = controls.window;
+                thread::spawn(move || {
+                    let text =
+                        match account::redeem_connect_code(&base, &code).and_then(|redeemed| {
+                            account::request_session(&base, &redeemed.device_id)
+                                .map(|session| (redeemed, session))
+                        }) {
+                            Ok((redeemed, session)) if session.accepted => {
+                                match (session.hub_id, session.hub_password) {
+                                    (Some(id), Some(secret)) => {
+                                        crate::ui::connect_via_account(id, secret);
+                                        "Connecting...".to_string()
+                                    }
+                                    _ => format!(
+                                        "{} accepted but did not send connection details.",
+                                        redeemed.device_name
+                                    ),
+                                }
+                            }
+                            Ok((redeemed, _)) => {
+                                format!("{} declined the connection.", redeemed.device_name)
+                            }
+                            Err(error) => format!("{error:#}"),
+                        };
+                    *RESULT_TEXT.lock().unwrap() = text;
+                    // SAFETY: posting to a window handle is thread-safe; a stale handle
+                    // fails harmlessly.
+                    unsafe { PostMessageW(window as HWND, WM_REDEEM_DONE, 0, 0) };
+                });
+            }
+        }
+        WM_REDEEM_DONE => {
+            if let Some(controls) = CONTROLS.get() {
+                set_text(controls.status, &RESULT_TEXT.lock().unwrap());
+                EnableWindow(controls.redeem as HWND, 1);
             }
         }
         WM_COMMAND if wparam & 0xffff == ID_REFRESH_DEVICES => refresh_devices_async(),

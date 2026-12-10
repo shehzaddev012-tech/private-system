@@ -10,9 +10,10 @@
 use anyhow::{anyhow, ensure, Context, Result};
 use harbor_proto::api::{
     client_signature_message, format_client_signature, ClientDeviceRegistration,
-    CreateEnrollmentTokenRequest, DeviceDto, EnrollRequest, EnrollResponse,
+    ConnectCodeResponse, CreateEnrollmentTokenRequest, DeviceDto, EnrollRequest, EnrollResponse,
     EnrollmentTokenResponse, LoginCompleteRequest, LoginRequest, LoginResponse, LoginStep,
-    RefreshRequest, RequestSessionResponse, TokenResponse, TotpVerifyRequest,
+    RedeemConnectCodeRequest, RedeemConnectCodeResponse, RefreshRequest, RequestSessionResponse,
+    TokenResponse, TotpConfirmRequest, TotpSetupRequest, TotpSetupResponse, TotpVerifyRequest,
     CLIENT_SIGNATURE_HEADER,
 };
 
@@ -176,16 +177,33 @@ fn describe_common(error: ureq::Error) -> anyhow::Error {
     }
 }
 
+/// What to do next after [`sign_in`].
+pub enum SignInStep {
+    /// Signed in; the account session is saved.
+    Done,
+    /// The account already has an authenticator; call [`sign_in`] again with the
+    /// 6-digit code it currently shows.
+    NeedsCode,
+    /// First sign-in for this account: no authenticator is set up yet. Show
+    /// `secret_base32` (or `otpauth_uri` as a QR code) for the person to add to their
+    /// authenticator app, then call [`confirm_totp_setup`] with the code it then shows.
+    NeedsSetup {
+        login_token: String,
+        secret_base32: String,
+        otpauth_uri: String,
+    },
+}
+
 /// Sign in to `base` (the account server's address). `totp` is the 6-digit authenticator
-/// code, needed only if the account has one set up; call this again with it once
-/// `Err` says so (see [`needs_totp`]).
-pub fn sign_in(base: &str, email: &str, password: &str, totp: Option<&str>) -> Result<()> {
+/// code, needed only if the account already has one set up; call this again with it
+/// once it returns [`SignInStep::NeedsCode`]. A brand new account instead returns
+/// [`SignInStep::NeedsSetup`]; finish that with [`confirm_totp_setup`], not by calling
+/// this again.
+pub fn sign_in(base: &str, email: &str, password: &str, totp: Option<&str>) -> Result<SignInStep> {
     ensure!(
         !base.trim().is_empty(),
         "set the account server address first"
     );
-    let identity = crate::store::identity()?;
-
     let login: LoginResponse = post_json(
         base,
         "/auth/login",
@@ -194,12 +212,14 @@ pub fn sign_in(base: &str, email: &str, password: &str, totp: Option<&str>) -> R
             password: password.to_string(),
         },
     )?;
-
-    let login_token = match login.next {
-        LoginStep::Complete => login.login_token,
+    match login.next {
+        LoginStep::Complete => {
+            complete_sign_in(base, email, login.login_token)?;
+            Ok(SignInStep::Done)
+        }
         LoginStep::Totp => {
             let Some(code) = totp else {
-                return Err(anyhow!(NEEDS_TOTP));
+                return Ok(SignInStep::NeedsCode);
             };
             let verified: LoginResponse = post_json(
                 base,
@@ -213,15 +233,46 @@ pub fn sign_in(base: &str, email: &str, password: &str, totp: Option<&str>) -> R
                 verified.next == LoginStep::Complete,
                 "unexpected next step after the authenticator code"
             );
-            verified.login_token
+            complete_sign_in(base, email, verified.login_token)?;
+            Ok(SignInStep::Done)
         }
         LoginStep::TotpSetup => {
-            return Err(anyhow!(
-                "this account needs an authenticator app set up first; that is not supported here yet"
-            ));
+            let setup: TotpSetupResponse = post_json(
+                base,
+                "/auth/totp/setup",
+                &TotpSetupRequest {
+                    login_token: login.login_token.clone(),
+                },
+            )?;
+            Ok(SignInStep::NeedsSetup {
+                login_token: login.login_token,
+                secret_base32: setup.secret_base32,
+                otpauth_uri: setup.otpauth_uri,
+            })
         }
-    };
+    }
+}
 
+/// Finishes a first-time sign-in (see [`SignInStep::NeedsSetup`]) once the authenticator
+/// app that was just given `secret_base32` produces its first code.
+pub fn confirm_totp_setup(base: &str, email: &str, login_token: &str, code: &str) -> Result<()> {
+    let confirmed: LoginResponse = post_json(
+        base,
+        "/auth/totp/confirm",
+        &TotpConfirmRequest {
+            login_token: login_token.to_string(),
+            code: code.to_string(),
+        },
+    )?;
+    ensure!(
+        confirmed.next == LoginStep::Complete,
+        "unexpected next step after confirming the authenticator code"
+    );
+    complete_sign_in(base, email, confirmed.login_token)
+}
+
+fn complete_sign_in(base: &str, email: &str, login_token: String) -> Result<()> {
+    let identity = crate::store::identity()?;
     let signature = identity.sign(login_token.as_bytes());
     let tokens: TokenResponse = post_json(
         base,
@@ -236,13 +287,8 @@ pub fn sign_in(base: &str, email: &str, password: &str, totp: Option<&str>) -> R
             },
         },
     )?;
-
     crate::store::save_account_session(email, &tokens.access_token, &tokens.refresh_token)
 }
-
-/// The exact message [`sign_in`] fails with when an authenticator code is needed, so the
-/// caller can show a code field and call it again.
-pub const NEEDS_TOTP: &str = "this account needs the 6-digit authenticator code";
 
 /// Register this computer as a remote-desktop device under the signed-in account, so it
 /// can eventually be reached by ID or password. Needs an administrator account, since
@@ -301,4 +347,33 @@ pub fn list_devices(base: &str) -> Result<Vec<DeviceDto>> {
     })?;
     devices.sort_by_key(|d| std::cmp::Reverse(d.enrolled_at));
     Ok(devices)
+}
+
+/// "Give remote access to someone else": creates a short code that delegates this
+/// account's own access to `device_id` to whoever redeems it, without them needing a
+/// grant or a team membership. Delegates at most what this account already has.
+pub fn create_connect_code(base: &str, device_id: &uuid::Uuid) -> Result<ConnectCodeResponse> {
+    with_fresh_token(base, |access_token| {
+        post_json_auth(
+            base,
+            &format!("/devices/{device_id}/connect-codes"),
+            access_token,
+            &serde_json::json!({}),
+        )
+    })
+}
+
+/// Redeems a connect code someone else created, granting this account temporary
+/// access to their device.
+pub fn redeem_connect_code(base: &str, code: &str) -> Result<RedeemConnectCodeResponse> {
+    with_fresh_token(base, |access_token| {
+        post_json_auth(
+            base,
+            "/connect-codes/redeem",
+            access_token,
+            &RedeemConnectCodeRequest {
+                code: code.to_string(),
+            },
+        )
+    })
 }

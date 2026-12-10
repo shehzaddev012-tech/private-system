@@ -10,9 +10,10 @@ use axum::{
 };
 use harbor_proto::{
     api::{
-        ApiErrorBody, CreateEnrollmentTokenRequest, DeviceDto, DeviceStatus, EnrollRequest,
-        EnrollResponse, EnrollmentTokenResponse, ListDevicesQuery, RequestSessionResponse,
-        Severity, UpdateDeviceRequest, UserRole,
+        ApiErrorBody, ConnectCodeResponse, CreateEnrollmentTokenRequest, DeviceDto, DeviceStatus,
+        EnrollRequest, EnrollResponse, EnrollmentTokenResponse, GrantObject, GrantSubject,
+        ListDevicesQuery, RedeemConnectCodeRequest, RedeemConnectCodeResponse,
+        RequestSessionResponse, Severity, UpdateDeviceRequest, UserRole,
     },
     ws::DeviceServerMessage,
 };
@@ -198,6 +199,104 @@ pub async fn get(
     }
     let online = ws::device::is_online(&state, row.id).await;
     Ok(Json(row.into_dto(online, a.features, a.may_control)))
+}
+
+/// How long an unredeemed connect code stays valid.
+const CONNECT_CODE_TTL: time::Duration = time::Duration::minutes(10);
+/// How long the access a redeemed code grants lasts, from redemption.
+const CONNECT_CODE_GRANT_TTL: time::Duration = time::Duration::hours(8);
+
+/// Create a code that delegates the caller's own access to this device to whoever
+/// redeems it: "give remote access to someone else" without them needing a grant,
+/// a team membership, or even an account on this device yet. Delegates at most what
+/// the caller already has -- a view-only caller can only hand out view-only codes.
+#[utoipa::path(post, path = "/devices/{id}/connect-codes", tag = "devices", params(("id" = Uuid, Path)), security(("bearer" = [])),
+    responses((status = 201, body = ConnectCodeResponse), (status = 404, body = ApiErrorBody)))]
+pub async fn create_connect_code(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ctx: ReqCtx,
+    Path(id): Path<Uuid>,
+) -> ApiResult<(StatusCode, Json<ConnectCodeResponse>)> {
+    let row = db::devices::find(&state.db, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("device"))?;
+    let a = authz::access_for(&state.db, &user.user, &row).await?;
+    if !a.can_view() {
+        return Err(ApiError::not_found("device"));
+    }
+    let (code, expires_at) = db::connect_codes::create(
+        &state.db,
+        row.id,
+        a.features,
+        a.may_control,
+        user.user.id,
+        CONNECT_CODE_TTL,
+    )
+    .await?;
+    audit::record(
+        &state.db,
+        Entry::user(user.user.id, "connect_code.created")
+            .target("device", row.id)
+            .ip(ctx.ip)
+            .request_id(ctx.request_id),
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(ConnectCodeResponse { code, expires_at }),
+    ))
+}
+
+/// Redeem a connect code: grants the redeeming account the code's access to its
+/// device for a while, so an ordinary `POST /devices/{id}/sessions` works right away.
+#[utoipa::path(post, path = "/connect-codes/redeem", tag = "devices", request_body = RedeemConnectCodeRequest, security(("bearer" = [])),
+    responses((status = 200, body = RedeemConnectCodeResponse), (status = 404, body = ApiErrorBody)))]
+pub async fn redeem_connect_code(
+    State(state): State<AppState>,
+    user: AuthUser,
+    ctx: ReqCtx,
+    Json(req): Json<RedeemConnectCodeRequest>,
+) -> ApiResult<Json<RedeemConnectCodeResponse>> {
+    let row = db::connect_codes::redeem(&state.db, &req.code, user.user.id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "connect_code_invalid",
+                "this code is wrong, already used, or has expired",
+            )
+        })?;
+    let device = db::devices::find(&state.db, row.device_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("device"))?;
+    db::grants::create(
+        &state.db,
+        GrantSubject::User {
+            user_id: user.user.id,
+        },
+        GrantObject::Device {
+            device_id: row.device_id,
+        },
+        row.features(),
+        row.may_control,
+        Some(time::OffsetDateTime::now_utc() + CONNECT_CODE_GRANT_TTL),
+        row.created_by,
+        "redeemed connect code",
+    )
+    .await?;
+    audit::record(
+        &state.db,
+        Entry::user(user.user.id, "connect_code.redeemed")
+            .target("device", row.device_id)
+            .ip(ctx.ip)
+            .request_id(ctx.request_id),
+    )
+    .await?;
+    Ok(Json(RedeemConnectCodeResponse {
+        device_id: row.device_id,
+        device_name: device.name,
+    }))
 }
 
 /// How long a session request waits for the host to answer before giving up.

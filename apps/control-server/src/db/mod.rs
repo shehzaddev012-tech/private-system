@@ -4,6 +4,7 @@
 
 pub mod audit;
 pub mod client_devices;
+pub mod connect_codes;
 pub mod devices;
 pub mod enrollment;
 pub mod grants;

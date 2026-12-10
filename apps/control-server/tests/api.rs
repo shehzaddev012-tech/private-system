@@ -689,6 +689,72 @@ async fn session_request_is_pushed_and_answered() {
     assert!(body["hub_id"].is_null());
 }
 
+/// A connect code delegates the creator's access to whoever redeems it, is good for
+/// one redemption only, and the redeemer then has ordinary access to the device.
+#[tokio::test]
+async fn connect_code_delegates_access_and_is_single_use() {
+    let app = TestApp::spawn().await;
+    let (admin, _, _) = app.admin_session().await;
+    let tok = body_json(
+        admin
+            .post(&app, "/devices/enrollment-tokens", &json!({}))
+            .await,
+    )
+    .await;
+    let host = Identity::generate();
+    let enrolled = body_json(app.post_json("/devices/enroll", &json!({ "token": tok["token"], "keys": host.public(), "hw_info": {}, "agent_version": "0.1.0" })).await).await;
+    let device_id: uuid::Uuid = serde_json::from_value(enrolled["device_id"].clone()).unwrap();
+
+    let (dev, _, _) = developer_session(&app, &admin, "dev@harbor.test").await;
+    assert_eq!(
+        dev.get(&app, &format!("/devices/{device_id}"))
+            .await
+            .status(),
+        404,
+        "no access before redeeming a code"
+    );
+
+    let r = admin
+        .post(
+            &app,
+            &format!("/devices/{device_id}/connect-codes"),
+            &json!({}),
+        )
+        .await;
+    assert_eq!(r.status(), 201);
+    let body = body_json(r).await;
+    let code = body["code"].as_str().unwrap().to_string();
+    assert!(!body["expires_at"].as_str().unwrap().is_empty());
+
+    let r = dev
+        .post(&app, "/connect-codes/redeem", &json!({ "code": code }))
+        .await;
+    assert_eq!(r.status(), 200);
+    let body = body_json(r).await;
+    assert_eq!(body["device_id"], device_id.to_string());
+
+    assert_eq!(
+        dev.get(&app, &format!("/devices/{device_id}"))
+            .await
+            .status(),
+        200,
+        "redeeming the code granted access"
+    );
+
+    // A distinct body (an extra ignored field): otherwise this would be byte-identical
+    // to the first redeem call within the same second, and the client-signature replay
+    // guard would reject it as a literal replay before it ever reached the handler.
+    let r = dev
+        .post(
+            &app,
+            "/connect-codes/redeem",
+            &json!({ "code": code, "nonce": "retry" }),
+        )
+        .await;
+    assert_eq!(r.status(), 404);
+    assert_eq!(error_code(r).await, "connect_code_invalid");
+}
+
 #[tokio::test]
 async fn device_goes_offline_when_heartbeats_stop() {
     let app = TestApp::spawn().await;

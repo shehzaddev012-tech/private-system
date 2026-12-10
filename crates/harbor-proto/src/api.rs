@@ -455,6 +455,37 @@ pub struct RequestSessionResponse {
     pub hub_password: Option<String>,
 }
 
+/// `POST /devices/{id}/connect-codes`: delegate some of the caller's own access to
+/// whoever redeems the returned code, for "give remote access to someone else"
+/// without a prior grant.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct ConnectCodeResponse {
+    /// The plaintext code, shown once.
+    pub code: String,
+    /// When the code stops being redeemable.
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
+/// `POST /connect-codes/redeem`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct RedeemConnectCodeRequest {
+    /// The code as typed by the person redeeming it.
+    pub code: String,
+}
+
+/// The device a redeemed code now grants access to.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+pub struct RedeemConnectCodeResponse {
+    /// The device id, for an immediate `POST /devices/{id}/sessions`.
+    pub device_id: Uuid,
+    /// The device's name, to show who redeemed what.
+    pub device_name: String,
+}
+
 /// Host device.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(ToSchema))]
