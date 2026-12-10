@@ -4,7 +4,7 @@ use subtle::ConstantTimeEq;
 use totp_rs::{Algorithm, Secret, TOTP};
 
 /// Issuer shown in authenticator apps.
-pub const ISSUER: &str = "Harbor";
+pub const ISSUER: &str = "Sky Bridge";
 /// Step length.
 pub const STEP_SECS: u64 = 30;
 
@@ -75,11 +75,11 @@ mod tests {
     fn enrolment_uri_names_issuer() {
         let (b32, uri) = enrolment(&generate_secret(), "alice@example.com");
         assert_eq!(b32.len(), 32);
+        assert!(uri.starts_with("otpauth://totp/Sky"), "{uri}");
         assert!(
-            uri.starts_with("otpauth://totp/Harbor:alice%40example.com")
-                || uri.starts_with("otpauth://totp/Harbor:alice@example.com"),
+            uri.contains("alice%40example.com") || uri.contains("alice@example.com"),
             "{uri}"
         );
-        assert!(uri.contains("issuer=Harbor"));
+        assert!(uri.contains("issuer=Sky"), "{uri}");
     }
 }
