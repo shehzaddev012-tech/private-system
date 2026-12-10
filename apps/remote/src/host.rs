@@ -156,7 +156,6 @@ fn run(shared: &Arc<Shared>) {
             return;
         }
     };
-    let _ = start_camera();
     let mut wait = 2;
     loop {
         let hub = shared.snapshot().hub;
@@ -281,7 +280,7 @@ fn ask_consent(peer: &str) -> bool {
         "Someone connecting from {peer} wants to see your screen and control your mouse and keyboard.\n\n\
          Only allow this if you are expecting it.\n\nAllow?"
     ));
-    let title = wide("Vatt: remote access request");
+    let title = wide("Sky Bridge: remote access request");
     // SAFETY: both strings are NUL-terminated and outlive the call.
     let answer = unsafe {
         MessageBoxW(
@@ -321,7 +320,7 @@ fn ask_file_consent(name: &str, size: u64) -> bool {
          Only allow this if you are expecting it.\n\nAllow?",
         human_size(size)
     ));
-    let title = wide("Vatt: incoming file");
+    let title = wide("Sky Bridge: incoming file");
     // SAFETY: both strings are NUL-terminated and outlive the call.
     let answer = unsafe {
         MessageBoxW(
@@ -339,7 +338,7 @@ fn incoming_files_dir() -> Result<PathBuf> {
     let profile = std::env::var("USERPROFILE").context("no user profile folder")?;
     Ok(PathBuf::from(profile)
         .join("Downloads")
-        .join("Vatt received files"))
+        .join("Sky Bridge received files"))
 }
 
 /// `name` with any path parts stripped, so a file can only ever land inside the
@@ -773,25 +772,6 @@ impl Held {
     }
 }
 
-/// Name meeting apps show for the camera.
-pub const CAMERA_NAME: &str = "Vatt Camera";
-
-/// The virtual camera. Once started it stays while Helm runs, so a meeting that has
-/// chosen it never loses it between sessions.
-static CAMERA: Mutex<Option<helm_camera::VirtualCamera>> = Mutex::new(None);
-
-/// Start the camera if it is installed and not running yet.
-pub fn start_camera() -> Result<()> {
-    if !crate::camera::installed() {
-        return Ok(());
-    }
-    let mut camera = CAMERA.lock().map_err(|_| anyhow!("poisoned"))?;
-    if camera.is_none() {
-        *camera = Some(helm_camera::VirtualCamera::start(CAMERA_NAME).map_err(|e| anyhow!("{e}"))?);
-    }
-    Ok(())
-}
-
 /// Sound in both directions for a session.
 ///
 /// This computer's sound (everything it plays, e.g. the people in a meeting) goes to the
@@ -802,7 +782,6 @@ struct Media {
     sound: Option<helm_audio::SystemAudioCapture>,
     mic: Option<helm_audio::Player>,
     mic_unavailable: bool,
-    camera_noted: bool,
 }
 
 impl Media {
@@ -812,13 +791,8 @@ impl Media {
             sound: None,
             mic: None,
             mic_unavailable: false,
-            camera_noted: false,
         };
         media.set_sound(true);
-        if let Err(error) = start_camera() {
-            media.camera_noted = true;
-            media.notice(format!("The camera could not start: {error}"));
-        }
         media
     }
 
@@ -885,37 +859,10 @@ impl Media {
         }
     }
 
-    fn camera(&mut self, picture: &[u8]) {
-        let camera = CAMERA.lock().ok();
-        match camera.as_ref().and_then(|c| c.as_ref()) {
-            Some(camera) => {
-                if let Ok(frame) = helm_camera::codec::decode(picture) {
-                    camera.push_frame(frame.width, frame.height, &frame.data);
-                }
-            }
-            None if !self.camera_noted => {
-                self.camera_noted = true;
-                self.notice(
-                    "Your camera cannot reach meetings on the other computer yet: there, open Vatt \
-                     and click \"Install Vatt Camera\" once (Windows 11), restart Vatt, then reconnect."
-                        .into(),
-                );
-            }
-            None => {}
-        }
-    }
-
     fn message(&mut self, message: ViewerMessage) {
         match message {
             ViewerMessage::WantSound(on) => self.set_sound(on),
             ViewerMessage::Mic(packet) => self.mic(&packet),
-            ViewerMessage::Camera(picture) => self.camera(&picture),
-            ViewerMessage::CameraOff => {
-                // Black until the viewer turns it on again.
-                if let Some(camera) = CAMERA.lock().ok().as_ref().and_then(|c| c.as_ref()) {
-                    camera.push_frame(64, 36, &[0, 0, 0, 255].repeat(64 * 36));
-                }
-            }
             // Intercepted in `input_loop` before it reaches here.
             ViewerMessage::Input(_)
             | ViewerMessage::Clipboard(_)
@@ -1163,7 +1110,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
 }
 
-/// Watches this computer's own mouse and keyboard, for the whole time Vatt runs, so
+/// Watches this computer's own mouse and keyboard, for the whole time Sky Bridge runs, so
 /// remote input can be overridden the moment a local person touches either one, and
 /// listens for Ctrl+Alt+F12 as a way to end every current session without touching the
 /// main window. It has no window of its own: the main window is the visible part of a

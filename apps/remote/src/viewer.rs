@@ -69,18 +69,14 @@ static SOUND_ON: AtomicBool = AtomicBool::new(true);
 static MIC: Mutex<Option<helm_audio::MicCapture>> = Mutex::new(None);
 static ECHO: Mutex<Option<helm_audio::EchoCapture>> = Mutex::new(None);
 const ID_MIC: usize = 202;
-const ID_CAMERA: usize = 203;
 const ID_FULLSCREEN: usize = 204;
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static TOOLBAR_SHOWN: AtomicBool = AtomicBool::new(true);
 static FULL_BUTTON: AtomicIsize = AtomicIsize::new(0);
 /// Whether full screen was considered for the first picture yet.
 static FIRST_PICTURE: AtomicBool = AtomicBool::new(true);
-static CAMERA: Mutex<Option<helm_camera::CameraCapture>> = Mutex::new(None);
-/// Camera pictures per second sent at most; the link drops stale ones anyway.
-const CAMERA_FPS: u32 = 15;
-/// (sound button, mic button, status text, camera button) child windows.
-static TOOLBAR: OnceLock<(isize, isize, isize, isize)> = OnceLock::new();
+/// (sound button, mic button, status text) child windows.
+static TOOLBAR: OnceLock<(isize, isize, isize)> = OnceLock::new();
 const WM_STATUS: u32 = WM_APP + 3;
 const WM_CURSOR_MOVED: u32 = WM_APP + 4;
 const WM_MONITORS: u32 = WM_APP + 5;
@@ -182,7 +178,7 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
     )?;
     ensure!(
         HostMessage::decode(&answer).map_err(|_| anyhow!(
-            "the other computer runs an older version of Vatt: install the latest from              vatt.trademint.online on both computers"
+            "the other computer runs an older version of Sky Bridge: install the latest from              vatt.trademint.online on both computers"
         ))? == HostMessage::Answer(true),
         "the other person declined the connection"
     );
@@ -191,7 +187,7 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
     receiver.set_limit(channel::Lane::Control, 256 * 1024);
     report("connected", "");
 
-    let title = format!("Vatt - {}", proto::format_id(id));
+    let title = format!("Sky Bridge - {}", proto::format_id(id));
     let window = create_window(&title)?;
     // Full size: the remote screen is shown as large, and so as sharp, as possible.
     // SAFETY: a window this thread just created.
@@ -472,8 +468,8 @@ fn show_toolbar(show: bool) {
     if TOOLBAR_SHOWN.swap(show, Ordering::Relaxed) == show {
         return;
     }
-    if let Some((a, b, c, d)) = TOOLBAR.get() {
-        for control in [*a, *b, *c, *d, FULL_BUTTON.load(Ordering::Relaxed)] {
+    if let Some((a, b, c)) = TOOLBAR.get() {
+        for control in [*a, *b, *c, FULL_BUTTON.load(Ordering::Relaxed)] {
             // SAFETY: child windows of the viewer.
             unsafe { ShowWindow(control as HWND, if show { SW_SHOW } else { SW_HIDE }) };
         }
@@ -685,37 +681,6 @@ unsafe fn paint(window: HWND) {
     EndPaint(window, &paint);
 }
 
-/// Turn the webcam on or off; returns whether it is now on.
-fn toggle_camera() -> bool {
-    let Ok(mut camera) = CAMERA.lock() else {
-        return false;
-    };
-    if camera.take().is_some() {
-        send_message(ViewerMessage::CameraOff);
-        return false;
-    }
-    let mut encoder = helm_camera::codec::FrameEncoder::new(640, 360, 50);
-    // About 0.6 Mbit/s: small pictures arrive quickly even on a slow upload.
-    encoder.set_target_bitrate(600_000, CAMERA_FPS);
-    let mut last = std::time::Instant::now() - Duration::from_secs(1);
-    let gap = Duration::from_millis(u64::from(1000 / CAMERA_FPS));
-    match helm_camera::CameraCapture::start(move |frame| {
-        if last.elapsed() >= gap {
-            last = std::time::Instant::now();
-            send_message(ViewerMessage::Camera(encoder.encode(&frame)));
-        }
-    }) {
-        Ok(capture) => {
-            *camera = Some(capture);
-            true
-        }
-        Err(error) => {
-            set_status(format!("Camera unavailable: {error}"));
-            false
-        }
-    }
-}
-
 /// Turn the microphone on or off; returns whether it is now on.
 fn toggle_mic() -> bool {
     let Ok(mut mic) = MIC.lock() else {
@@ -757,7 +722,7 @@ fn show_file_status(text: String) {
         *notice = Some((text.clone(), std::time::Instant::now()));
     }
     set_status(text);
-    if let Some((_, _, status, _)) = TOOLBAR.get() {
+    if let Some((_, _, status)) = TOOLBAR.get() {
         // SAFETY: a child window of the viewer, posted to from any thread.
         unsafe { PostMessageW(*status as HWND, WM_STATUS, 0, 0) };
     }
@@ -895,15 +860,14 @@ unsafe fn create_toolbar(window: HWND) {
     };
     let sound = make("BUTTON", "Sound: On", 0, ID_SOUND, 8, 100);
     let mic = make("BUTTON", "Mic: Off", 0, ID_MIC, 114, 100);
-    let camera = make("BUTTON", "Camera: Off", 0, ID_CAMERA, 220, 110);
-    let full = make("BUTTON", "Full screen", 0, ID_FULLSCREEN, 336, 110);
+    let full = make("BUTTON", "Full screen", 0, ID_FULLSCREEN, 220, 110);
     FULL_BUTTON.store(full, Ordering::Relaxed);
     // Hidden until the host says there is more than one monitor to choose from.
-    let monitor = make("BUTTON", "Monitor: All", 0, ID_MONITOR, 452, 110);
+    let monitor = make("BUTTON", "Monitor: All", 0, ID_MONITOR, 336, 110);
     MONITOR_BUTTON.store(monitor, Ordering::Relaxed);
     ShowWindow(monitor as HWND, SW_HIDE);
-    let status = make("STATIC", "Connecting...", 0x200, 0, 568, 648);
-    let _ = TOOLBAR.set((sound, mic, status, camera));
+    let status = make("STATIC", "Connecting...", 0x200, 0, 452, 764);
+    let _ = TOOLBAR.set((sound, mic, status));
 }
 
 unsafe extern "system" fn window_proc(
@@ -946,17 +910,8 @@ unsafe extern "system" fn window_proc(
             PostMessageW(window, WM_STATUS, 0, 0);
             SetFocus(window);
         }
-        WM_COMMAND if wparam & 0xffff == ID_CAMERA => {
-            let on = toggle_camera();
-            if let Some((.., button)) = TOOLBAR.get() {
-                let text = wide(if on { "Camera: On" } else { "Camera: Off" });
-                SetWindowTextW(*button as HWND, text.as_ptr());
-            }
-            PostMessageW(window, WM_STATUS, 0, 0);
-            SetFocus(window);
-        }
         WM_STATUS => {
-            if let (Some((_, _, status, _)), Ok(text)) = (TOOLBAR.get(), STATUS.lock()) {
+            if let (Some((_, _, status)), Ok(text)) = (TOOLBAR.get(), STATUS.lock()) {
                 let text = wide(&text);
                 SetWindowTextW(*status as HWND, text.as_ptr());
             }
@@ -1032,7 +987,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_ENDED => {
             let text = wide("The session has ended.");
-            let title = wide("Vatt");
+            let title = wide("Sky Bridge");
             MessageBoxW(
                 window,
                 text.as_ptr(),

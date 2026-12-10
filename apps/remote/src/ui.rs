@@ -52,7 +52,6 @@ const ID_CONNECT: usize = 112;
 const ID_HUB: usize = 120;
 const ID_SAVE_HUB: usize = 121;
 const ID_AUTOSTART: usize = 130;
-const ID_CAMERA: usize = 140;
 const ID_DISCONNECT_NOW: usize = 142;
 const ID_REMEMBER_PEER: usize = 143;
 const ID_SWITCH_CONTROL: usize = 144;
@@ -109,8 +108,8 @@ enum ButtonKind {
 fn button_kind(id: usize) -> Option<ButtonKind> {
     match id {
         ID_CONNECT => Some(ButtonKind::Primary),
-        ID_COPY_ID | ID_COPY_PW | ID_NEW_PW | ID_SET_PW | ID_SAVE_HUB | ID_CAMERA
-        | ID_DISCONNECT_NOW | ID_SWITCH_CONTROL => Some(ButtonKind::Secondary),
+        ID_COPY_ID | ID_COPY_PW | ID_NEW_PW | ID_SET_PW | ID_SAVE_HUB | ID_DISCONNECT_NOW
+        | ID_SWITCH_CONTROL => Some(ButtonKind::Secondary),
         _ => None,
     }
 }
@@ -131,7 +130,6 @@ struct Ui {
     autostart: isize,
     unattended: isize,
     one_time: isize,
-    camera: isize,
     disconnect_now: isize,
     switch_control: isize,
     labels: Vec<isize>,
@@ -179,7 +177,7 @@ pub fn run() -> i32 {
     let password = match store::password() {
         Ok(password) => password,
         Err(error) => {
-            message(&format!("Vatt cannot store its settings: {error:#}"));
+            message(&format!("Sky Bridge cannot store its settings: {error:#}"));
             return 1;
         }
     };
@@ -207,7 +205,7 @@ pub fn run() -> i32 {
 
         // Clipped so our card backgrounds never paint over a child control.
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let title = wide("Vatt Remote Desktop");
+        let title = wide("Sky Bridge Remote Desktop");
         let window = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -223,7 +221,7 @@ pub fn run() -> i32 {
             ptr::null(),
         );
         if window.is_null() {
-            message("Vatt could not open its window.");
+            message("Sky Bridge could not open its window.");
             return 1;
         }
         let dpi = match GetDpiForWindow(window) {
@@ -268,7 +266,7 @@ pub fn run() -> i32 {
 
 fn message(text: &str) {
     let text = wide(text);
-    let title = wide("Vatt");
+    let title = wide("Sky Bridge");
     // SAFETY: NUL-terminated strings that outlive the call.
     unsafe {
         MessageBoxW(
@@ -466,7 +464,7 @@ unsafe fn build(
     );
     let autostart = m.make(
         "BUTTON",
-        "Start Vatt when Windows starts",
+        "Start Sky Bridge when Windows starts",
         BS_AUTOCHECKBOX | tab,
         0,
         ID_AUTOSTART,
@@ -557,7 +555,7 @@ unsafe fn build(
     let viewer_status = m.make("STATIC", "", 0, 0, 0, (414, 200, 338, 66), small);
     labels.push(m.make(
         "STATIC",
-        "Ask the other person for the ID and password shown in their Vatt window.",
+        "Ask the other person for the ID and password shown in their Sky Bridge window.",
         0,
         0,
         0,
@@ -583,16 +581,6 @@ unsafe fn build(
         0,
         ID_SAVE_HUB,
         (476, 377, 90, 30),
-        normal,
-    );
-
-    let camera = m.make(
-        "BUTTON",
-        "Install Vatt Camera",
-        tab | BS_OWNERDRAW,
-        0,
-        ID_CAMERA,
-        (576, 377, 192, 30),
         normal,
     );
 
@@ -628,7 +616,6 @@ unsafe fn build(
         autostart,
         unattended,
         one_time,
-        camera,
         disconnect_now,
         switch_control,
         labels,
@@ -687,20 +674,6 @@ fn refresh() {
     set_text(ui.status, &status);
     set_text(ui.viewer_status, &view.viewer);
     set_check(ui.autostart, view.autostart);
-    let (camera_text, camera_enabled) = if !crate::camera::available() {
-        ("Camera not included", false)
-    } else if !crate::camera::supported() {
-        ("Camera needs Windows 11", false)
-    } else if crate::camera::installed() && crate::camera::up_to_date() {
-        ("Vatt Camera installed", false)
-    } else if crate::camera::installed() {
-        ("Update Vatt Camera", true)
-    } else {
-        ("Install Vatt Camera", true)
-    };
-    set_text(ui.camera, camera_text);
-    // SAFETY: a live child window.
-    unsafe { EnableWindow(ui.camera as HWND, i32::from(camera_enabled)) };
     set_check(ui.unattended, view.unattended);
     set_check(ui.one_time, view.one_time_password);
     // SAFETY: a live child window.
@@ -867,21 +840,6 @@ unsafe fn on_command(window: HWND, id: usize) {
             }
             set_text(ui.set_pw, "");
         }
-        ID_CAMERA => {
-            let shared = ui.shared.clone();
-            shared.update(|v| {
-                v.notice = "Installing the camera (Windows will ask for permission)...".into()
-            });
-            std::thread::spawn(move || {
-                let outcome = crate::camera::run_elevated("install-camera");
-                shared.update(|v| {
-                    v.notice = match outcome {
-                        Ok(()) => "Camera installed. Restart Vatt; a connected viewer's camera then appears as \"Vatt Camera\" in meeting apps here.".into(),
-                        Err(error) => format!("The camera was not installed: {error:#}"),
-                    }
-                });
-            });
-        }
         ID_AUTOSTART => {
             let want = is_checked(ui.autostart);
             match store::set_autostart(want) {
@@ -899,7 +857,7 @@ unsafe fn on_command(window: HWND, id: usize) {
                     "Anyone who has your ID and password will be able to see and control this computer without you clicking Yes.\n\n\
                      A small \u{201C}Connected\u{201D} control with a Disconnect button always shows while someone is connected.\n\nTurn this on?",
                 );
-                let title = wide("Vatt: allow connections without asking");
+                let title = wide("Sky Bridge: allow connections without asking");
                 let answer = MessageBoxW(
                     window,
                     text.as_ptr(),
@@ -996,7 +954,7 @@ unsafe fn add_tray(window: HWND, instance: *mut std::ffi::c_void) {
     for (slot, unit) in data
         .szTip
         .iter_mut()
-        .zip(wide("Vatt Remote Desktop").iter())
+        .zip(wide("Sky Bridge Remote Desktop").iter())
     {
         *slot = *unit;
     }
@@ -1017,7 +975,7 @@ unsafe fn remove_tray(window: HWND) {
 /// `window` must be valid.
 unsafe fn tray_menu(window: HWND) {
     let menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, MENU_OPEN, wide("Open Vatt").as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_OPEN, wide("Open Sky Bridge").as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_LOG, wide("View session log").as_ptr());
     AppendMenuW(
         menu,

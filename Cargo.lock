@@ -1501,7 +1501,6 @@ dependencies = [
  "harbor-crypto",
  "harbor-link",
  "helm-audio",
- "helm-camera",
  "jpeg-encoder",
  "windows-sys 0.59.0",
  "zeroize",
@@ -1563,25 +1562,6 @@ dependencies = [
  "ringbuf",
  "rubato",
  "sonora",
-]
-
-[[package]]
-name = "helm-camera"
-version = "0.1.0"
-dependencies = [
- "jpeg-encoder",
- "windows",
- "windows-core",
- "zune-jpeg",
-]
-
-[[package]]
-name = "helm-vcam"
-version = "0.1.0"
-dependencies = [
- "helm-camera",
- "windows",
- "windows-core",
 ]
 
 [[package]]

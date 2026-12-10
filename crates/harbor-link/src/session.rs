@@ -60,12 +60,8 @@ pub enum ViewerMessage {
     Input(Input),
     /// Encoded microphone sound, to be played into the host's virtual microphone.
     Mic(Vec<u8>),
-    /// One camera picture (JPEG), for the host's virtual camera.
-    Camera(Vec<u8>),
     /// Whether the viewer wants to hear the host's sound.
     WantSound(bool),
-    /// The viewer turned their camera off.
-    CameraOff,
     /// Text just copied at the viewer, so the host can paste it too.
     Clipboard(String),
     /// Which of the host's monitors to show from now on: 0 = all combined, else that
@@ -94,9 +90,7 @@ const FILE_RESULT: u8 = 0x1B;
 
 const INPUT: u8 = 0x01;
 const MIC: u8 = 0x02;
-const CAMERA: u8 = 0x03;
 const WANT_SOUND: u8 = 0x04;
-const CAMERA_OFF: u8 = 0x05;
 const VIEWER_CLIPBOARD: u8 = 0x06;
 const SELECT_MONITOR: u8 = 0x07;
 const FILE_OFFER: u8 = 0x08;
@@ -259,7 +253,6 @@ impl ViewerMessage {
     pub fn lane(&self) -> Lane {
         match self {
             Self::Mic(_) => Lane::Audio,
-            Self::Camera(_) => Lane::Media,
             // Never dropped and ordered, like the screen frames that travel the other
             // way on this same lane; the host only ever accepts it from a viewer while
             // a file transfer is actually in progress.
@@ -273,9 +266,7 @@ impl ViewerMessage {
         match self {
             Self::Input(input) => [&[INPUT][..], &input.encode()].concat(),
             Self::Mic(data) => [&[MIC][..], data].concat(),
-            Self::Camera(data) => [&[CAMERA][..], data].concat(),
             Self::WantSound(on) => vec![WANT_SOUND, u8::from(*on)],
-            Self::CameraOff => vec![CAMERA_OFF],
             Self::Clipboard(text) => [&[VIEWER_CLIPBOARD][..], text.as_bytes()].concat(),
             Self::SelectMonitor(choice) => vec![SELECT_MONITOR, *choice],
             Self::FileOffer { name, size } => {
@@ -298,9 +289,7 @@ impl ViewerMessage {
         Ok(match kind {
             INPUT => Self::Input(Input::decode(body)?),
             MIC if !body.is_empty() => Self::Mic(body.to_vec()),
-            CAMERA if !body.is_empty() => Self::Camera(body.to_vec()),
             WANT_SOUND if body.len() == 1 => Self::WantSound(body[0] == 1),
-            CAMERA_OFF if body.is_empty() => Self::CameraOff,
             VIEWER_CLIPBOARD if body.len() <= MAX_CLIPBOARD => {
                 Self::Clipboard(String::from_utf8_lossy(body).into_owned())
             }
@@ -376,9 +365,7 @@ mod tests {
         for message in [
             ViewerMessage::Input(Input::Move { x: 3, y: 4 }),
             ViewerMessage::Mic(vec![1; 30]),
-            ViewerMessage::Camera(vec![0xFF, 0xD8]),
             ViewerMessage::WantSound(false),
-            ViewerMessage::CameraOff,
             ViewerMessage::Clipboard("copied at the viewer".into()),
             ViewerMessage::SelectMonitor(0),
             ViewerMessage::SelectMonitor(2),
@@ -395,7 +382,6 @@ mod tests {
         ] {
             assert_eq!(ViewerMessage::decode(&message.encode()).unwrap(), message);
         }
-        assert_eq!(ViewerMessage::Camera(vec![1]).lane(), Lane::Media);
         assert_eq!(ViewerMessage::FileChunk(vec![1]).lane(), Lane::Bulk);
     }
 

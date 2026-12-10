@@ -1,6 +1,6 @@
 [package]
 name = "harbor-remote"
-description = "Vatt remote desktop for Windows: share this computer, or control another one"
+description = "Sky Bridge remote desktop for Windows: share this computer, or control another one"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,7 +16,6 @@ path = "src/main.rs"
 harbor-crypto = { workspace = true }
 harbor-link = { workspace = true }
 helm-audio = { path = "../../crates/helm-audio" }
-helm-camera = { path = "../../crates/helm-camera" }
 anyhow = { workspace = true }
 zeroize = { workspace = true }
 jpeg-encoder = "0.6"

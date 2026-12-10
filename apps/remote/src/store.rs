@@ -229,7 +229,7 @@ pub fn log_declined(peer: &str) -> Result<()> {
 }
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_NAME: &str = "Vatt";
+const RUN_NAME: &str = "Sky Bridge";
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -294,6 +294,7 @@ pub fn set_autostart(on: bool) -> Result<()> {
         // Earlier builds used another name; never start twice.
         let _ = RegDeleteValueW(key, wide("Helm").as_ptr());
         let _ = RegDeleteValueW(key, wide("Malik").as_ptr());
+        let _ = RegDeleteValueW(key, wide("Vatt").as_ptr());
         let status = if on {
             RegSetValueExW(
                 key,
