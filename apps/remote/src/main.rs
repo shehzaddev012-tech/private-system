@@ -3,11 +3,15 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod account;
+#[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod screen;
+#[cfg(windows)]
+mod signin;
 #[cfg(windows)]
 mod state;
 #[cfg(windows)]

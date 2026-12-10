@@ -1,0 +1,128 @@
+//! Signing in to a Sky Bridge account (the control plane), as the first step towards
+//! replacing a bare ID and password with real accounts and device registration.
+//!
+//! This only covers sign-in itself: `POST /auth/login`, then (if the account has an
+//! authenticator) `POST /auth/totp/verify`, then `POST /auth/complete`, which proves this
+//! machine's identity with the same Ed25519 key already used for the hub and returns a
+//! bearer token. Listing and enrolling remote-desktop devices under that account is a
+//! separate, later step.
+
+use anyhow::{anyhow, ensure, Context, Result};
+use harbor_proto::api::{
+    ClientDeviceRegistration, LoginCompleteRequest, LoginRequest, LoginResponse, LoginStep,
+    TokenResponse, TotpVerifyRequest,
+};
+
+fn url(base: &str, path: &str) -> String {
+    format!(
+        "{}{}{path}",
+        base.trim_end_matches('/'),
+        harbor_proto::API_PREFIX
+    )
+}
+
+fn post_json<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    base: &str,
+    path: &str,
+    body: &T,
+) -> Result<R> {
+    let response = ureq::post(&url(base, path))
+        .send_json(body)
+        .map_err(describe)?;
+    response
+        .into_json::<R>()
+        .context("the account server sent back something unexpected")
+}
+
+fn describe(error: ureq::Error) -> anyhow::Error {
+    match error {
+        ureq::Error::Status(401, _) => anyhow!("the email or password is not right"),
+        ureq::Error::Status(429, _) => anyhow!("too many attempts: wait a bit and try again"),
+        ureq::Error::Status(code, response) => {
+            let detail = response
+                .into_json::<serde_json::Value>()
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            anyhow!(
+                "the account server refused this (HTTP {code}){}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            )
+        }
+        ureq::Error::Transport(transport) => {
+            anyhow!("could not reach the account server: {transport}")
+        }
+    }
+}
+
+/// Sign in to `base` (the account server's address). `totp` is the 6-digit authenticator
+/// code, needed only if the account has one set up; call this again with it once
+/// `Err` says so (see [`needs_totp`]).
+pub fn sign_in(base: &str, email: &str, password: &str, totp: Option<&str>) -> Result<()> {
+    ensure!(
+        !base.trim().is_empty(),
+        "set the account server address first"
+    );
+    let identity = crate::store::identity()?;
+
+    let login: LoginResponse = post_json(
+        base,
+        "/auth/login",
+        &LoginRequest {
+            email: email.to_string(),
+            password: password.to_string(),
+        },
+    )?;
+
+    let login_token = match login.next {
+        LoginStep::Complete => login.login_token,
+        LoginStep::Totp => {
+            let Some(code) = totp else {
+                return Err(anyhow!(NEEDS_TOTP));
+            };
+            let verified: LoginResponse = post_json(
+                base,
+                "/auth/totp/verify",
+                &TotpVerifyRequest {
+                    login_token: login.login_token,
+                    code: code.to_string(),
+                },
+            )?;
+            ensure!(
+                verified.next == LoginStep::Complete,
+                "unexpected next step after the authenticator code"
+            );
+            verified.login_token
+        }
+        LoginStep::TotpSetup => {
+            return Err(anyhow!(
+                "this account needs an authenticator app set up first; that is not supported here yet"
+            ));
+        }
+    };
+
+    let signature = identity.sign(login_token.as_bytes());
+    let tokens: TokenResponse = post_json(
+        base,
+        "/auth/complete",
+        &LoginCompleteRequest {
+            login_token,
+            client_device: ClientDeviceRegistration {
+                name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into()),
+                os_info: serde_json::json!({ "os": "windows" }),
+                keys: identity.public(),
+                signature: data_encoding::BASE64URL_NOPAD.encode(&signature),
+            },
+        },
+    )?;
+
+    crate::store::save_account_session(email, &tokens.access_token, &tokens.refresh_token)
+}
+
+/// The exact message [`sign_in`] fails with when an authenticator code is needed, so the
+/// caller can show a code field and call it again.
+pub const NEEDS_TOTP: &str = "this account needs the 6-digit authenticator code";

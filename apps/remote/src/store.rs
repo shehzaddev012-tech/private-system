@@ -228,6 +228,58 @@ pub fn log_declined(peer: &str) -> Result<()> {
     ))
 }
 
+/// Address of the Sky Bridge account server (control plane), e.g. `https://accounts.example.com`.
+pub fn control_url() -> String {
+    fs::read_to_string(dir().join("control.txt"))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Remember the control-plane address.
+pub fn save_control_url(url: &str) -> Result<()> {
+    fs::create_dir_all(dir()).context("cannot create settings folder")?;
+    fs::write(dir().join("control.txt"), url.trim())
+        .context("cannot save the account server address")
+}
+
+/// A signed-in account session: the email it belongs to and the tokens issued for it.
+/// Only `email` is shown today; the tokens are read back here for the device listing and
+/// enrollment calls that come next.
+#[allow(dead_code)]
+pub struct AccountSession {
+    pub email: String,
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+/// The signed-in account, if any (sealed with DPAPI, like the password).
+pub fn account_session() -> Option<AccountSession> {
+    let bytes = keys().load("account_session").ok()??;
+    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    let mut parts = text.splitn(3, '\n');
+    Some(AccountSession {
+        email: parts.next()?.to_string(),
+        access_token: parts.next()?.to_string(),
+        refresh_token: parts.next()?.to_string(),
+    })
+}
+
+/// Remember a signed-in account's tokens.
+pub fn save_account_session(email: &str, access_token: &str, refresh_token: &str) -> Result<()> {
+    keys()
+        .store(
+            "account_session",
+            format!("{email}\n{access_token}\n{refresh_token}").as_bytes(),
+        )
+        .context("cannot save the account sign-in")
+}
+
+/// Forget the signed-in account.
+pub fn forget_account_session() -> Result<()> {
+    keys().remove("account_session").context("cannot sign out")
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Sky Bridge";
 

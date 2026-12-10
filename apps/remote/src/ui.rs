@@ -73,6 +73,7 @@ const BS_AUTOCHECKBOX: u32 = 3;
 const MENU_OPEN: usize = 201;
 const MENU_EXIT: usize = 202;
 const MENU_LOG: usize = 203;
+const MENU_SIGN_IN: usize = 204;
 const WM_TRAY: u32 = WM_APP + 20;
 const EM_SETLIMITTEXT: u32 = 0xC5;
 
@@ -980,6 +981,12 @@ unsafe fn tray_menu(window: HWND) {
     AppendMenuW(
         menu,
         MF_STRING,
+        MENU_SIGN_IN,
+        wide("Sign in to account...").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING,
         MENU_EXIT,
         wide("Exit (stops sharing)").as_ptr(),
     );
@@ -1013,6 +1020,7 @@ unsafe fn tray_menu(window: HWND) {
                 1,
             );
         }
+        MENU_SIGN_IN => crate::signin::open(),
         MENU_EXIT => {
             DestroyWindow(window);
         }
