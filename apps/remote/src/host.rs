@@ -65,6 +65,10 @@ const BUSY_FOR_MS: u64 = 1500;
 static LAST_REMOTE_INPUT: AtomicU64 = AtomicU64::new(0);
 /// Wrong passwords in a row before a new password is generated.
 const MAX_FAILURES: u32 = 5;
+/// How long a connected viewer may go without doing anything real (mouse, keyboard,
+/// clipboard, a file...) before this computer disconnects it on its own. The keepalive
+/// ping the viewer sends while otherwise idle does not count.
+const IDLE_SESSION_TIMEOUT_MS: u64 = 20 * 60 * 1000;
 const HOTKEY_ID: i32 = 1;
 
 static LAST_LOCAL_INPUT: AtomicU64 = AtomicU64::new(0);
@@ -473,6 +477,11 @@ fn session_body(
     // viewer has its own capture loop and may want to look at a different one.
     let monitor_choice = Arc::new(AtomicU8::new(0));
     let input_monitor_choice = monitor_choice.clone();
+    // When this viewer last did something real (not just the keepalive ping), so an
+    // idle connection can end itself; see `IDLE_SESSION_TIMEOUT_MS`.
+    // SAFETY: no preconditions.
+    let activity = Arc::new(AtomicU64::new(unsafe { GetTickCount64() }));
+    let input_activity = activity.clone();
     let input = thread::spawn(move || {
         let result = input_loop(
             receiver,
@@ -481,6 +490,7 @@ fn session_body(
             &input_over,
             id,
             &input_monitor_choice,
+            &input_activity,
         );
         input_over.store(true, Ordering::SeqCst);
         channel::close(&input_stream);
@@ -490,7 +500,14 @@ fn session_body(
     let cursor_over = over.clone();
     let cursor = thread::spawn(move || cursor_loop(&cursor_sender, &cursor_over));
 
-    let result = capture_loop(sender, &drawn, over, &monitor_list, &monitor_choice);
+    let result = capture_loop(
+        sender,
+        &drawn,
+        over,
+        &monitor_list,
+        &monitor_choice,
+        &activity,
+    );
     over.store(true, Ordering::SeqCst);
     sender.shutdown();
     channel::close(stream);
@@ -577,6 +594,7 @@ fn capture_loop(
     over: &AtomicBool,
     monitors: &[screen::Monitor],
     choice: &AtomicU8,
+    activity: &AtomicU64,
 ) -> Result<()> {
     let mut previous: Option<screen::Image> = None;
     let mut sent = 0u64;
@@ -587,9 +605,16 @@ fn capture_loop(
         std::collections::HashMap::new();
     while !over.load(Ordering::SeqCst) {
         // SAFETY: no preconditions.
-        let busy = unsafe { GetTickCount64() }
-            .saturating_sub(LAST_REMOTE_INPUT.load(Ordering::Relaxed))
-            < BUSY_FOR_MS;
+        let now = unsafe { GetTickCount64() };
+        if now.saturating_sub(activity.load(Ordering::Relaxed)) > IDLE_SESSION_TIMEOUT_MS {
+            let _ = post(
+                sender,
+                HostMessage::Notice("Disconnected: no activity for a while.".into()),
+            );
+            flush(sender);
+            break;
+        }
+        let busy = now.saturating_sub(LAST_REMOTE_INPUT.load(Ordering::Relaxed)) < BUSY_FOR_MS;
         thread::sleep(if busy { BUSY_TICK } else { IDLE_TICK });
         let stats = sender.stats();
         if let Some(level) = pace.decide(stats) {
@@ -906,6 +931,7 @@ fn input_loop(
     over: &AtomicBool,
     id: u64,
     monitor_choice: &AtomicU8,
+    activity: &AtomicU64,
 ) -> Result<()> {
     let mut held = Held::default();
     let mut incoming_file: Option<IncomingFile> = None;
@@ -917,6 +943,15 @@ fn input_loop(
             Ok(message) => message,
             Err(error) => break Err(error),
         };
+        // Anything but the keepalive ping and frame acknowledgements counts as the
+        // viewer actually doing something.
+        if !matches!(
+            message,
+            ViewerMessage::Input(Input::Ping | Input::FrameDone)
+        ) {
+            // SAFETY: no preconditions.
+            activity.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+        }
         let input = match message {
             ViewerMessage::Input(input) => input,
             // Treated like input: only the viewer in control may change what is on the
