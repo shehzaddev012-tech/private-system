@@ -7,20 +7,27 @@
 use std::{
     net::TcpStream,
     ptr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, ensure, Context, Result};
-use harbor_proto::ws::{device_challenge_message, DeviceClientMessage, DeviceServerMessage};
+use harbor_proto::{
+    ws::{device_challenge_message, DeviceClientMessage, DeviceServerMessage},
+    ConcurrencyPolicy, ConsentPolicy, DevicePolicy,
+};
 use tungstenite::{HandshakeError, Message, WebSocket};
 use uuid::Uuid;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    FindWindowW, MessageBoxW, PostMessageW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONWARNING,
+    MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, WM_COMMAND,
 };
 
 use crate::{state::Shared, store};
+
+/// Title of the consent dialog, also used to find and auto-close it on a policy timeout.
+const CONSENT_TITLE: &str = "Sky Bridge: remote access request";
 
 /// Re-attempt a dropped or failed connection after this long.
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
@@ -30,6 +37,21 @@ const READ_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 type WsSocket = WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>;
+
+/// The device policy from the last `auth_ok` or `policy_update`, applied by [`crate::host`]
+/// to every session regardless of how it was reached. Defaults to
+/// [`DevicePolicy::default`] (everything allowed) while not connected to an account, so
+/// plain ID-and-password use is unaffected.
+static CURRENT_POLICY: Mutex<Option<DevicePolicy>> = Mutex::new(None);
+
+/// The device policy to enforce right now.
+pub fn current_policy() -> DevicePolicy {
+    CURRENT_POLICY.lock().unwrap().clone().unwrap_or_default()
+}
+
+fn set_current_policy(policy: DevicePolicy) {
+    *CURRENT_POLICY.lock().unwrap() = Some(policy);
+}
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -146,14 +168,22 @@ fn connect_and_serve(shared: &Arc<Shared>) -> Result<()> {
         },
     )?;
 
-    let heartbeat_interval = match recv(&mut socket, Instant::now() + HANDSHAKE_TIMEOUT)? {
-        DeviceServerMessage::AuthOk {
-            heartbeat_interval_s,
-            ..
-        } => Duration::from_secs(heartbeat_interval_s.max(5) as u64),
-        DeviceServerMessage::Error { code, message } => return Err(anyhow!("{code}: {message}")),
-        other => return Err(anyhow!("unexpected message after auth: {other:?}")),
-    };
+    let (mut policy, heartbeat_interval) =
+        match recv(&mut socket, Instant::now() + HANDSHAKE_TIMEOUT)? {
+            DeviceServerMessage::AuthOk {
+                policy,
+                heartbeat_interval_s,
+                ..
+            } => (
+                policy,
+                Duration::from_secs(heartbeat_interval_s.max(5) as u64),
+            ),
+            DeviceServerMessage::Error { code, message } => {
+                return Err(anyhow!("{code}: {message}"))
+            }
+            other => return Err(anyhow!("unexpected message after auth: {other:?}")),
+        };
+    set_current_policy(policy.clone());
 
     send(
         &mut socket,
@@ -170,8 +200,15 @@ fn connect_and_serve(shared: &Arc<Shared>) -> Result<()> {
 
     loop {
         match socket.read() {
-            Ok(Message::Text(t)) => handle(&mut socket, shared, serde_json::from_str(&t)?)?,
-            Ok(Message::Binary(b)) => handle(&mut socket, shared, serde_json::from_slice(&b)?)?,
+            Ok(Message::Text(t)) => {
+                handle(&mut socket, shared, &mut policy, serde_json::from_str(&t)?)?
+            }
+            Ok(Message::Binary(b)) => handle(
+                &mut socket,
+                shared,
+                &mut policy,
+                serde_json::from_slice(&b)?,
+            )?,
             Ok(Message::Close(_)) => return Ok(()),
             Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)) => {}
             Err(ref e) if is_timeout(e) => {}
@@ -194,14 +231,23 @@ fn send_heartbeat(socket: &mut WsSocket) -> Result<()> {
     )
 }
 
-fn handle(socket: &mut WsSocket, shared: &Arc<Shared>, msg: DeviceServerMessage) -> Result<()> {
+fn handle(
+    socket: &mut WsSocket,
+    shared: &Arc<Shared>,
+    policy: &mut DevicePolicy,
+    msg: DeviceServerMessage,
+) -> Result<()> {
     match msg {
         DeviceServerMessage::SessionRequest {
             session_id,
             requested_by,
         } => {
             let view = shared.snapshot();
-            let accept = view.id.is_some() && ask_session_consent(&requested_by);
+            let exclusive_conflict =
+                policy.concurrency == ConcurrencyPolicy::Exclusive && view.in_session;
+            let accept = view.id.is_some()
+                && !exclusive_conflict
+                && ask_session_consent(&requested_by, policy);
             let (hub_id, hub_password) = if accept {
                 (
                     view.id.map(|id| id.to_string()),
@@ -220,8 +266,9 @@ fn handle(socket: &mut WsSocket, shared: &Arc<Shared>, msg: DeviceServerMessage)
                 },
             )?;
         }
-        DeviceServerMessage::PolicyUpdate { .. } => {
-            // Policy enforcement is not implemented yet; received but not yet applied.
+        DeviceServerMessage::PolicyUpdate { policy: new_policy } => {
+            *policy = new_policy.clone();
+            set_current_policy(new_policy);
         }
         DeviceServerMessage::Revoked { reason } => {
             let _ = store::forget_device_enrollment();
@@ -233,12 +280,28 @@ fn handle(socket: &mut WsSocket, shared: &Arc<Shared>, msg: DeviceServerMessage)
     Ok(())
 }
 
-fn ask_session_consent(requested_by: &str) -> bool {
+/// Shows the consent prompt, or decides without one, according to the device's policy.
+fn ask_session_consent(requested_by: &str, policy: &DevicePolicy) -> bool {
+    match policy.consent {
+        ConsentPolicy::Unattended => true,
+        ConsentPolicy::AskRequired => prompt_consent(requested_by),
+        ConsentPolicy::AskAllowOnTimeout => {
+            arm_consent_timeout(policy.consent_timeout_s, true);
+            prompt_consent(requested_by)
+        }
+        ConsentPolicy::AskDenyOnTimeout => {
+            arm_consent_timeout(policy.consent_timeout_s, false);
+            prompt_consent(requested_by)
+        }
+    }
+}
+
+fn prompt_consent(requested_by: &str) -> bool {
     let text = wide(&format!(
         "{requested_by} wants to connect to this computer using your Sky Bridge account.\n\n\
          Only allow this if you are expecting it.\n\nAllow?"
     ));
-    let title = wide("Sky Bridge: remote access request");
+    let title = wide(CONSENT_TITLE);
     // SAFETY: both strings are NUL-terminated and outlive the call.
     let answer = unsafe {
         MessageBoxW(
@@ -249,4 +312,23 @@ fn ask_session_consent(requested_by: &str) -> bool {
         )
     };
     answer == IDYES
+}
+
+/// After `timeout_s`, closes the still-open consent dialog with the policy's default
+/// answer, so an unanswered prompt does not block forever.
+fn arm_consent_timeout(timeout_s: u32, default_allow: bool) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(timeout_s.into()));
+        let title = wide(CONSENT_TITLE);
+        // SAFETY: looking up the dialog by its exact title and posting the same
+        // WM_COMMAND a click on Yes/No would send; a window that is not found or has
+        // already closed is handled by the null check and by the dialog itself.
+        unsafe {
+            let hwnd = FindWindowW(ptr::null(), title.as_ptr());
+            if !hwnd.is_null() {
+                let answer = if default_allow { IDYES } else { IDNO };
+                PostMessageW(hwnd, WM_COMMAND, answer as usize, 0);
+            }
+        }
+    });
 }

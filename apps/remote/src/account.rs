@@ -9,9 +9,11 @@
 
 use anyhow::{anyhow, ensure, Context, Result};
 use harbor_proto::api::{
-    ClientDeviceRegistration, CreateEnrollmentTokenRequest, DeviceDto, EnrollRequest,
-    EnrollResponse, EnrollmentTokenResponse, LoginCompleteRequest, LoginRequest, LoginResponse,
-    LoginStep, RequestSessionResponse, TokenResponse, TotpVerifyRequest,
+    client_signature_message, format_client_signature, ClientDeviceRegistration,
+    CreateEnrollmentTokenRequest, DeviceDto, EnrollRequest, EnrollResponse,
+    EnrollmentTokenResponse, LoginCompleteRequest, LoginRequest, LoginResponse, LoginStep,
+    RefreshRequest, RequestSessionResponse, TokenResponse, TotpVerifyRequest,
+    CLIENT_SIGNATURE_HEADER,
 };
 
 fn url(base: &str, path: &str) -> String {
@@ -35,16 +37,24 @@ fn post_json<T: serde::Serialize, R: serde::de::DeserializeOwned>(
         .context("the account server sent back something unexpected")
 }
 
-/// Like [`post_json`], but with the signed-in account's bearer token attached.
+/// Like [`post_json`], but with the signed-in account's bearer token attached and,
+/// since the control plane requires it on every mutating authenticated request, this
+/// computer's identity signature over the exact bytes sent (see [`sign_request`]).
 fn post_json_auth<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     base: &str,
     path: &str,
     access_token: &str,
     body: &T,
 ) -> Result<R> {
+    let identity = crate::store::identity()?;
+    let bytes = serde_json::to_vec(body)?;
+    let signed_path = format!("{}{path}", harbor_proto::API_PREFIX);
+    let signature = sign_request(&identity, "POST", &signed_path, &bytes);
     let response = ureq::post(&url(base, path))
         .set("Authorization", &format!("Bearer {access_token}"))
-        .send_json(body)
+        .set(CLIENT_SIGNATURE_HEADER, &signature)
+        .set("Content-Type", "application/json")
+        .send_bytes(&bytes)
         .map_err(describe_auth)?;
     response
         .into_json::<R>()
@@ -74,14 +84,72 @@ fn describe(error: ureq::Error) -> anyhow::Error {
     describe_common(error)
 }
 
-/// For bearer-authenticated calls, where a 401 means the sign-in has expired, not that a
-/// password was wrong; also forgets the stale session so the UI reflects it.
+/// For bearer-authenticated calls, where a 401 means the access token needs refreshing
+/// (see [`SESSION_EXPIRED`] and [`with_fresh_token`]), not that a password was wrong.
 fn describe_auth(error: ureq::Error) -> anyhow::Error {
     if let ureq::Error::Status(401, _) = error {
-        let _ = crate::store::forget_account_session();
-        return anyhow!("your sign-in has expired; sign in again");
+        return anyhow!(SESSION_EXPIRED);
     }
     describe_common(error)
+}
+
+/// The exact message a bearer-authenticated call fails with when the access token has
+/// expired; matched by [`with_fresh_token`] to retry after a refresh.
+const SESSION_EXPIRED: &str = "your sign-in has expired; sign in again";
+
+/// Calls `request` with the signed-in account's current access token. If it reports the
+/// token has expired, refreshes it once (see [`refresh_session`]) and retries; if the
+/// refresh itself fails, forgets the stale session so the UI reflects it.
+fn with_fresh_token<R>(base: &str, request: impl Fn(&str) -> Result<R>) -> Result<R> {
+    let session =
+        crate::store::account_session().ok_or_else(|| anyhow!("sign in to an account first"))?;
+    match request(&session.access_token) {
+        Err(error) if error.to_string() == SESSION_EXPIRED => {
+            if let Err(error) = refresh_session(base, &session) {
+                let _ = crate::store::forget_account_session();
+                return Err(error.context(SESSION_EXPIRED));
+            }
+            let session = crate::store::account_session()
+                .ok_or_else(|| anyhow!("sign in to an account first"))?;
+            request(&session.access_token)
+        }
+        other => other,
+    }
+}
+
+/// Signs `body` with this computer's identity key, the way the control plane requires
+/// for `/auth/refresh`: see [`client_signature_message`].
+fn sign_request(
+    identity: &harbor_crypto::Identity,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> String {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default();
+    let body_sha256_hex = data_encoding::HEXLOWER.encode(&harbor_crypto::random::sha256(body));
+    let message = client_signature_message(method, path, timestamp, &body_sha256_hex);
+    format_client_signature(timestamp, &identity.sign(&message))
+}
+
+/// Rotates the signed-in account's refresh token for a fresh access token.
+fn refresh_session(base: &str, session: &crate::store::AccountSession) -> Result<()> {
+    let identity = crate::store::identity()?;
+    let path = format!("{}/auth/refresh", harbor_proto::API_PREFIX);
+    let body = serde_json::to_vec(&RefreshRequest {
+        refresh_token: session.refresh_token.clone(),
+    })?;
+    let signature = sign_request(&identity, "POST", &path, &body);
+    let response = ureq::post(&url(base, "/auth/refresh"))
+        .set(CLIENT_SIGNATURE_HEADER, &signature)
+        .send_bytes(&body)
+        .map_err(describe_auth)?;
+    let tokens: TokenResponse = response
+        .into_json()
+        .context("the account server sent back something unexpected")?;
+    crate::store::save_account_session(&session.email, &tokens.access_token, &tokens.refresh_token)
 }
 
 fn describe_common(error: ureq::Error) -> anyhow::Error {
@@ -181,21 +249,20 @@ pub const NEEDS_TOTP: &str = "this account needs the 6-digit authenticator code"
 /// only an administrator may create the one-time enrollment token this uses; returns the
 /// key fingerprint to show once enrolled.
 pub fn enroll_this_device(base: &str) -> Result<String> {
-    let session =
-        crate::store::account_session().ok_or_else(|| anyhow!("sign in to an account first"))?;
     let identity = crate::store::identity()?;
-
     let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
-    let token: EnrollmentTokenResponse = post_json_auth(
-        base,
-        "/devices/enrollment-tokens",
-        &session.access_token,
-        &CreateEnrollmentTokenRequest {
-            name_hint: Some(hostname.clone()),
-            group_id: None,
-            ttl_secs: Some(300),
-        },
-    )
+    let token: EnrollmentTokenResponse = with_fresh_token(base, |access_token| {
+        post_json_auth(
+            base,
+            "/devices/enrollment-tokens",
+            access_token,
+            &CreateEnrollmentTokenRequest {
+                name_hint: Some(hostname.clone()),
+                group_id: None,
+                ttl_secs: Some(300),
+            },
+        )
+    })
     .context("could not create an enrollment token (an administrator account is needed)")?;
 
     let enrolled: EnrollResponse = post_json(
@@ -217,21 +284,21 @@ pub fn enroll_this_device(base: &str) -> Result<String> {
 /// and the signed-in account may reach it, the person at that computer is asked to allow
 /// it, and this returns its current hub ID and password on success.
 pub fn request_session(base: &str, device_id: &uuid::Uuid) -> Result<RequestSessionResponse> {
-    let session =
-        crate::store::account_session().ok_or_else(|| anyhow!("sign in to an account first"))?;
-    post_json_auth(
-        base,
-        &format!("/devices/{device_id}/sessions"),
-        &session.access_token,
-        &serde_json::json!({}),
-    )
+    with_fresh_token(base, |access_token| {
+        post_json_auth(
+            base,
+            &format!("/devices/{device_id}/sessions"),
+            access_token,
+            &serde_json::json!({}),
+        )
+    })
 }
 
 /// Every device enrolled under the signed-in account, newest first.
 pub fn list_devices(base: &str) -> Result<Vec<DeviceDto>> {
-    let session =
-        crate::store::account_session().ok_or_else(|| anyhow!("sign in to an account first"))?;
-    let mut devices: Vec<DeviceDto> = get_json_auth(base, "/devices", &session.access_token)?;
+    let mut devices: Vec<DeviceDto> = with_fresh_token(base, |access_token| {
+        get_json_auth(base, "/devices", access_token)
+    })?;
     devices.sort_by_key(|d| std::cmp::Reverse(d.enrolled_at));
     Ok(devices)
 }

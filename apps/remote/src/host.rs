@@ -115,13 +115,27 @@ pub fn connected_viewers() -> Vec<(u64, String, bool)> {
 }
 
 /// Give one connected viewer the mouse and keyboard; every other one becomes view-only.
-/// Only the person at this computer can do this, from the main window.
+/// Only the person at this computer can do this, from the main window. Refused if the
+/// signed-in account's device policy does not allow control at all.
 pub fn give_control(id: u64) {
+    if !crate::device_channel::current_policy()
+        .features_allowed
+        .contains(harbor_proto::Features::CONTROL)
+    {
+        return;
+    }
     *CONTROLLER.lock().unwrap() = Some(id);
 }
 
-/// Send clipboard text just copied at this computer to every connected viewer.
+/// Send clipboard text just copied at this computer to every connected viewer, unless
+/// the device policy forbids it.
 fn broadcast_clipboard(text: String) {
+    if !crate::device_channel::current_policy()
+        .features_allowed
+        .contains(harbor_proto::Features::CLIPBOARD_OUT)
+    {
+        return;
+    }
     let message = HostMessage::Clipboard(text);
     for entry in SESSIONS.lock().unwrap().iter() {
         if let Some(sender) = &entry.sender {
@@ -907,7 +921,12 @@ fn input_loop(
             // Treated like input: only the viewer in control may change what is on the
             // clipboard here, or save a file here at all.
             ViewerMessage::Clipboard(text) => {
-                if *CONTROLLER.lock().unwrap() == Some(id) {
+                let policy = crate::device_channel::current_policy();
+                if *CONTROLLER.lock().unwrap() == Some(id)
+                    && policy
+                        .features_allowed
+                        .contains(harbor_proto::Features::CLIPBOARD_IN)
+                {
                     crate::clipboard::write_text(&text);
                 }
                 continue;
@@ -918,8 +937,13 @@ fn input_loop(
                 continue;
             }
             ViewerMessage::FileOffer { name, size } => {
+                let policy = crate::device_channel::current_policy();
+                let max_file = MAX_INCOMING_FILE.min(u64::from(policy.max_file_mb) * 1024 * 1024);
                 let allowed = *CONTROLLER.lock().unwrap() == Some(id)
-                    && size <= MAX_INCOMING_FILE
+                    && size <= max_file
+                    && policy
+                        .features_allowed
+                        .contains(harbor_proto::Features::FILE_PUSH)
                     && ask_file_consent(&name, size);
                 incoming_file = allowed
                     .then(|| create_incoming_file(&name))
