@@ -9,7 +9,7 @@ use std::{
     net::TcpStream,
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -358,6 +358,16 @@ fn session_body(
     id: u64,
 ) -> Result<()> {
     post(sender, HostMessage::Answer(true))?;
+    let monitor_list = screen::monitors();
+    post(
+        sender,
+        HostMessage::Monitors(
+            monitor_list
+                .iter()
+                .map(|m| (m.width as u16, m.height as u16))
+                .collect(),
+        ),
+    )?;
     // The viewer never sends screen data; camera pictures are bounded.
     receiver.set_limit(Lane::Bulk, 0);
     receiver.set_limit(Lane::Media, 1024 * 1024);
@@ -366,6 +376,10 @@ fn session_body(
     let input_stream = stream.try_clone()?;
     let input_sender = sender.clone();
     let input_over = over.clone();
+    // Which of this viewer's monitors to capture: a per-session choice, since each
+    // viewer has its own capture loop and may want to look at a different one.
+    let monitor_choice = Arc::new(AtomicU8::new(0));
+    let input_monitor_choice = monitor_choice.clone();
     let input = thread::spawn(move || {
         let result = input_loop(
             receiver,
@@ -373,6 +387,7 @@ fn session_body(
             Media::new(input_sender),
             &input_over,
             id,
+            &input_monitor_choice,
         );
         input_over.store(true, Ordering::SeqCst);
         channel::close(&input_stream);
@@ -382,7 +397,7 @@ fn session_body(
     let cursor_over = over.clone();
     let cursor = thread::spawn(move || cursor_loop(&cursor_sender, &cursor_over));
 
-    let result = capture_loop(sender, &drawn, over);
+    let result = capture_loop(sender, &drawn, over, &monitor_list, &monitor_choice);
     over.store(true, Ordering::SeqCst);
     sender.shutdown();
     channel::close(stream);
@@ -463,7 +478,13 @@ impl Pace {
     }
 }
 
-fn capture_loop(sender: &Sender, drawn: &AtomicU64, over: &AtomicBool) -> Result<()> {
+fn capture_loop(
+    sender: &Sender,
+    drawn: &AtomicU64,
+    over: &AtomicBool,
+    monitors: &[screen::Monitor],
+    choice: &AtomicU8,
+) -> Result<()> {
     let mut previous: Option<screen::Image> = None;
     let mut sent = 0u64;
     let mut pace = Pace::new();
@@ -501,7 +522,13 @@ fn capture_loop(sender: &Sender, drawn: &AtomicU64, over: &AtomicBool) -> Result
         {
             continue;
         }
-        let Ok(full) = screen::capture(false) else {
+        // 0 = the whole desktop; otherwise a specific monitor, 1-indexed to match the
+        // order the viewer was told about in `HostMessage::Monitors`.
+        let region = match usize::from(choice.load(Ordering::Relaxed)) {
+            0 => None,
+            n => monitors.get(n - 1).copied(),
+        };
+        let Ok(full) = screen::capture(false, region) else {
             continue;
         };
         let (quality, percent) = LEVELS[pace.level];
@@ -514,7 +541,12 @@ fn capture_loop(sender: &Sender, drawn: &AtomicU64, over: &AtomicBool) -> Result
         } else {
             full
         };
-        if previous.is_none() {
+        // A different size (a fresh connection, or the viewer switching monitors) means
+        // every stale sharpening entry is for tiles that may not even exist any more.
+        if previous
+            .as_ref()
+            .is_none_or(|p| p.width != now.width || p.height != now.height)
+        {
             sharpness.clear();
         }
         let changed = screen::changed_tiles(previous.as_ref(), &now);
@@ -764,7 +796,9 @@ impl Media {
                 }
             }
             // Intercepted in `input_loop` before it reaches here.
-            ViewerMessage::Input(_) | ViewerMessage::Clipboard(_) => {}
+            ViewerMessage::Input(_)
+            | ViewerMessage::Clipboard(_)
+            | ViewerMessage::SelectMonitor(_) => {}
         }
     }
 }
@@ -775,6 +809,7 @@ fn input_loop(
     mut media: Media,
     over: &AtomicBool,
     id: u64,
+    monitor_choice: &AtomicU8,
 ) -> Result<()> {
     let mut held = Held::default();
     let result = loop {
@@ -793,6 +828,11 @@ fn input_loop(
                 if *CONTROLLER.lock().unwrap() == Some(id) {
                     crate::clipboard::write_text(&text);
                 }
+                continue;
+            }
+            // Only affects this viewer's own picture, so no control check is needed.
+            ViewerMessage::SelectMonitor(choice) => {
+                monitor_choice.store(choice, Ordering::Relaxed);
                 continue;
             }
             other => {

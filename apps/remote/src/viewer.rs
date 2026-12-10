@@ -8,7 +8,7 @@ use std::{
     io::{BufRead, Write},
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         mpsc, Mutex, OnceLock,
     },
     thread,
@@ -80,7 +80,15 @@ const CAMERA_FPS: u32 = 15;
 static TOOLBAR: OnceLock<(isize, isize, isize, isize)> = OnceLock::new();
 const WM_STATUS: u32 = WM_APP + 3;
 const WM_CURSOR_MOVED: u32 = WM_APP + 4;
+const WM_MONITORS: u32 = WM_APP + 5;
 const ID_SOUND: usize = 201;
+const ID_MONITOR: usize = 205;
+/// How many monitors the host told us about; the "Monitor" button is hidden until this
+/// is more than one.
+static MONITOR_COUNT: AtomicU8 = AtomicU8::new(0);
+/// 0 = all monitors combined, else that one, 1-indexed.
+static MONITOR_CHOICE: AtomicU8 = AtomicU8::new(0);
+static MONITOR_BUTTON: AtomicIsize = AtomicIsize::new(0);
 /// Height of the control strip above the picture, in 96-dpi pixels.
 const TOOLBAR_HEIGHT: i32 = 34;
 
@@ -301,6 +309,10 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
                     }
                 }
                 HostMessage::Clipboard(text) => clipboard::write_text(&text),
+                HostMessage::Monitors(list) => {
+                    MONITOR_COUNT.store(list.len().min(255) as u8, Ordering::Relaxed);
+                    post(WM_MONITORS);
+                }
                 HostMessage::Answer(_) => {}
             }
         }
@@ -427,6 +439,11 @@ fn show_toolbar(show: bool) {
         for control in [*a, *b, *c, *d, FULL_BUTTON.load(Ordering::Relaxed)] {
             // SAFETY: child windows of the viewer.
             unsafe { ShowWindow(control as HWND, if show { SW_SHOW } else { SW_HIDE }) };
+        }
+        let monitor = MONITOR_BUTTON.load(Ordering::Relaxed);
+        if monitor != 0 && MONITOR_COUNT.load(Ordering::Relaxed) > 1 {
+            // SAFETY: as above.
+            unsafe { ShowWindow(monitor as HWND, if show { SW_SHOW } else { SW_HIDE }) };
         }
     }
 }
@@ -751,7 +768,11 @@ unsafe fn create_toolbar(window: HWND) {
     let camera = make("BUTTON", "Camera: Off", 0, ID_CAMERA, 220, 110);
     let full = make("BUTTON", "Full screen", 0, ID_FULLSCREEN, 336, 110);
     FULL_BUTTON.store(full, Ordering::Relaxed);
-    let status = make("STATIC", "Connecting...", 0x200, 0, 456, 760);
+    // Hidden until the host says there is more than one monitor to choose from.
+    let monitor = make("BUTTON", "Monitor: All", 0, ID_MONITOR, 452, 110);
+    MONITOR_BUTTON.store(monitor, Ordering::Relaxed);
+    ShowWindow(monitor as HWND, SW_HIDE);
+    let status = make("STATIC", "Connecting...", 0x200, 0, 568, 648);
     let _ = TOOLBAR.set((sound, mic, status, camera));
 }
 
@@ -817,6 +838,32 @@ unsafe extern "system" fn window_proc(
             if let Some(text) = clipboard::changed_locally() {
                 send_message(ViewerMessage::Clipboard(text));
             }
+        }
+        WM_MONITORS => {
+            let button = MONITOR_BUTTON.load(Ordering::Relaxed);
+            if button != 0 {
+                let show = MONITOR_COUNT.load(Ordering::Relaxed) > 1;
+                ShowWindow(button as HWND, if show { SW_SHOW } else { SW_HIDE });
+            }
+        }
+        WM_COMMAND if wparam & 0xffff == ID_MONITOR => {
+            let count = MONITOR_COUNT.load(Ordering::Relaxed);
+            if count > 0 {
+                let next = (MONITOR_CHOICE.load(Ordering::Relaxed) + 1) % (count + 1);
+                MONITOR_CHOICE.store(next, Ordering::Relaxed);
+                send_message(ViewerMessage::SelectMonitor(next));
+                let label = if next == 0 {
+                    "Monitor: All".to_string()
+                } else {
+                    format!("Monitor: {next}")
+                };
+                let button = MONITOR_BUTTON.load(Ordering::Relaxed);
+                if button != 0 {
+                    let text = wide(&label);
+                    SetWindowTextW(button as HWND, text.as_ptr());
+                }
+            }
+            SetFocus(window);
         }
         WM_ERASEBKGND => return 1,
         WM_FRAME | WM_SIZE => {

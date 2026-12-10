@@ -43,6 +43,9 @@ pub enum HostMessage {
     },
     /// Text just copied at the host, so the viewer can paste it too.
     Clipboard(String),
+    /// The host's monitors (width, height each), sent once per session so the viewer can
+    /// offer to show just one instead of all of them combined.
+    Monitors(Vec<(u16, u16)>),
 }
 
 /// Viewer to host.
@@ -60,6 +63,9 @@ pub enum ViewerMessage {
     CameraOff,
     /// Text just copied at the viewer, so the host can paste it too.
     Clipboard(String),
+    /// Which of the host's monitors to show from now on: 0 = all combined, else that
+    /// monitor alone (1-indexed, matching the order of [`HostMessage::Monitors`]).
+    SelectMonitor(u8),
 }
 
 const ANSWER: u8 = 0x10;
@@ -71,6 +77,7 @@ const AUDIO: u8 = 0x15;
 const NOTICE: u8 = 0x16;
 const STATS: u8 = 0x17;
 const HOST_CLIPBOARD: u8 = 0x18;
+const MONITORS: u8 = 0x19;
 
 const INPUT: u8 = 0x01;
 const MIC: u8 = 0x02;
@@ -78,6 +85,7 @@ const CAMERA: u8 = 0x03;
 const WANT_SOUND: u8 = 0x04;
 const CAMERA_OFF: u8 = 0x05;
 const VIEWER_CLIPBOARD: u8 = 0x06;
+const SELECT_MONITOR: u8 = 0x07;
 
 /// Largest pointer image accepted (pixels per side).
 pub const MAX_CURSOR_SIDE: u16 = 128;
@@ -141,6 +149,14 @@ impl HostMessage {
                 out
             }
             Self::Clipboard(text) => [&[HOST_CLIPBOARD][..], text.as_bytes()].concat(),
+            Self::Monitors(list) => {
+                let mut out = vec![MONITORS, list.len().min(255) as u8];
+                for (width, height) in list.iter().take(255) {
+                    out.extend_from_slice(&width.to_be_bytes());
+                    out.extend_from_slice(&height.to_be_bytes());
+                }
+                out
+            }
         }
     }
 
@@ -196,6 +212,19 @@ impl HostMessage {
             HOST_CLIPBOARD if body.len() <= MAX_CLIPBOARD => {
                 Self::Clipboard(String::from_utf8_lossy(body).into_owned())
             }
+            MONITORS => {
+                ensure!(!body.is_empty(), "missing monitor count");
+                let count = usize::from(body[0]);
+                let rest = &body[1..];
+                ensure!(rest.len() == count * 4, "bad monitor list");
+                Self::Monitors(
+                    rest.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| (u16_at(c, 0), u16_at(c, 2)))
+                        .collect(),
+                )
+            }
             _ => bail!("unknown message from the host"),
         })
     }
@@ -220,6 +249,7 @@ impl ViewerMessage {
             Self::WantSound(on) => vec![WANT_SOUND, u8::from(*on)],
             Self::CameraOff => vec![CAMERA_OFF],
             Self::Clipboard(text) => [&[VIEWER_CLIPBOARD][..], text.as_bytes()].concat(),
+            Self::SelectMonitor(choice) => vec![SELECT_MONITOR, *choice],
         }
     }
 
@@ -237,6 +267,7 @@ impl ViewerMessage {
             VIEWER_CLIPBOARD if body.len() <= MAX_CLIPBOARD => {
                 Self::Clipboard(String::from_utf8_lossy(body).into_owned())
             }
+            SELECT_MONITOR if body.len() == 1 => Self::SelectMonitor(body[0]),
             _ => bail!("unknown message from the viewer"),
         })
     }
@@ -274,6 +305,8 @@ mod tests {
                 level: 2,
             },
             HostMessage::Clipboard("copied at the host".into()),
+            HostMessage::Monitors(vec![(1920, 1080), (2560, 1440)]),
+            HostMessage::Monitors(vec![]),
         ] {
             assert_eq!(HostMessage::decode(&message.encode()).unwrap(), message);
         }
@@ -290,6 +323,8 @@ mod tests {
             ViewerMessage::WantSound(false),
             ViewerMessage::CameraOff,
             ViewerMessage::Clipboard("copied at the viewer".into()),
+            ViewerMessage::SelectMonitor(0),
+            ViewerMessage::SelectMonitor(2),
         ] {
             assert_eq!(ViewerMessage::decode(&message.encode()).unwrap(), message);
         }
@@ -304,6 +339,9 @@ mod tests {
             &[[HOST_CLIPBOARD].as_slice(), &vec![b'x'; MAX_CLIPBOARD + 1]].concat()
         )
         .is_err());
+        // Claims two monitors but only gives one's worth of bytes.
+        assert!(HostMessage::decode(&[MONITORS, 2, 0, 1, 0, 2]).is_err());
+        assert!(ViewerMessage::decode(&[SELECT_MONITOR]).is_err());
         // Pointer image claiming 200x200.
         let mut shape = vec![CURSOR_SHAPE, 0, 0, 0, 1, 0, 200, 0, 200, 0, 0, 0, 0];
         shape.extend(vec![0; 200 * 200 * 4]);

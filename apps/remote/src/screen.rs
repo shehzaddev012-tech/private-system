@@ -8,15 +8,16 @@ use std::{mem, ptr};
 use anyhow::{anyhow, bail, ensure, Result};
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use windows_sys::Win32::{
+    Foundation::{BOOL, LPARAM, RECT},
     Graphics::Gdi::{
-        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-        SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HDC,
-        SRCCOPY,
+        BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
+        GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO, SRCCOPY,
     },
     UI::WindowsAndMessaging::{
         DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING,
-        DI_NORMAL, ICONINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        DI_NORMAL, ICONINFO, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     },
 };
 use zune_jpeg::{
@@ -37,19 +38,75 @@ pub struct Image {
     pub pixels: Vec<u8>,
 }
 
-/// Capture the whole desktop. The pointer is drawn in only if `with_cursor`; sessions
-/// send it separately so it can move without waiting for a frame.
-pub fn capture(with_cursor: bool) -> Result<Image> {
+/// A connected monitor's bounds, in the same absolute coordinate space as the pointer
+/// (which can be negative: a monitor placed left of or above the primary one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Monitor {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+    pub primary: bool,
+}
+
+unsafe extern "system" fn collect_monitor(
+    handle: HMONITOR,
+    _dc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    let mut info: MONITORINFO = mem::zeroed();
+    info.cbSize = mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(handle, &mut info) != 0 {
+        let r = info.rcMonitor;
+        (*(data as *mut Vec<Monitor>)).push(Monitor {
+            left: r.left,
+            top: r.top,
+            width: r.right - r.left,
+            height: r.bottom - r.top,
+            primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+        });
+    }
+    1
+}
+
+/// Every connected monitor, left to right then top to bottom. This order is what a
+/// viewer's chosen monitor index (1-based; 0 means all of them combined) refers to.
+pub fn monitors() -> Vec<Monitor> {
+    let mut list: Vec<Monitor> = Vec::new();
+    // SAFETY: `collect_monitor` only ever writes through `data`, which points at `list`
+    // for the duration of this call and nowhere else.
+    unsafe {
+        EnumDisplayMonitors(
+            ptr::null_mut(),
+            ptr::null(),
+            Some(collect_monitor),
+            ptr::addr_of_mut!(list) as LPARAM,
+        );
+    }
+    list.sort_by_key(|m| (m.top, m.left));
+    list
+}
+
+/// Capture the desktop, or just `region` of it if given. The pointer is drawn in only if
+/// `with_cursor`; sessions send it separately so it can move without waiting for a frame.
+pub fn capture(with_cursor: bool, region: Option<Monitor>) -> Result<Image> {
     // SAFETY: every GDI object created here is released before returning, and the
     // DIB section is exactly width * height * 4 bytes.
     unsafe {
-        // The whole desktop, so every monitor is shared as one picture.
-        let (left, top) = (
+        let origin = (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
         );
-        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        // The whole desktop by default, so every monitor is shared as one picture.
+        let region = region.unwrap_or(Monitor {
+            left: origin.0,
+            top: origin.1,
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            primary: true,
+        });
+        let (width, height) = (region.width, region.height);
         ensure!(width > 0 && height > 0, "no screen");
         let screen = GetDC(ptr::null_mut());
         ensure!(!screen.is_null(), "no screen device");
@@ -67,7 +124,10 @@ pub fn capture(with_cursor: bool) -> Result<Image> {
             Err(anyhow!("could not create capture bitmap"))
         } else {
             let previous = SelectObject(memory, bitmap);
-            // Fails while the secure desktop (UAC, lock screen) is showing.
+            // Fails while the secure desktop (UAC, lock screen) is showing. Source
+            // coordinates are relative to the virtual screen's own origin, which is why
+            // the region's absolute position is offset by it (and lands on 0,0 for the
+            // default, whole-desktop region).
             let copied = BitBlt(
                 memory,
                 0,
@@ -75,15 +135,15 @@ pub fn capture(with_cursor: bool) -> Result<Image> {
                 width,
                 height,
                 screen,
-                0,
-                0,
+                region.left - origin.0,
+                region.top - origin.1,
                 SRCCOPY | CAPTUREBLT,
             );
             let image = if copied == 0 {
                 Err(anyhow!("screen is not capturable right now"))
             } else {
                 if with_cursor {
-                    draw_cursor(memory, left, top);
+                    draw_cursor(memory, region.left, region.top);
                 }
                 let length = width as usize * height as usize * 4;
                 Ok(Image {
@@ -450,7 +510,7 @@ mod tests {
     /// still screen is: the viewer's copy must end up practically identical.
     #[test]
     fn a_still_screen_ends_up_nearly_exact() {
-        let Ok(now) = capture(false) else {
+        let Ok(now) = capture(false, None) else {
             return;
         };
         let tiles = changed_tiles(None, &now);
@@ -513,6 +573,36 @@ mod tests {
         assert!(small.pixels.chunks(4).all(|p| p == [10, 20, 30, 255]));
     }
 
+    /// Every real machine running this test has at least one monitor, with a sane size,
+    /// and exactly one of them marked primary.
+    #[test]
+    fn monitors_lists_at_least_one_with_exactly_one_primary() {
+        let list = monitors();
+        if list.is_empty() {
+            eprintln!("no monitors reported here");
+            return;
+        }
+        assert!(list.iter().all(|m| m.width > 0 && m.height > 0));
+        assert_eq!(list.iter().filter(|m| m.primary).count(), 1);
+    }
+
+    /// Capturing just one monitor gives exactly that monitor's size.
+    #[test]
+    fn capturing_one_monitor_matches_its_own_size() {
+        let Some(monitor) = monitors().into_iter().next() else {
+            eprintln!("no monitors reported here");
+            return;
+        };
+        let Ok(image) = capture(false, Some(monitor)) else {
+            eprintln!("screen not capturable here");
+            return;
+        };
+        assert_eq!(
+            (image.width, image.height),
+            (monitor.width as usize, monitor.height as usize)
+        );
+    }
+
     #[test]
     fn the_pointer_can_be_read() {
         let Some((_, _, _, handle)) = cursor_state() else {
@@ -545,7 +635,7 @@ mod tests {
     /// Captures this machine's real screen and checks it survives the trip.
     #[test]
     fn real_screen_capture_roundtrips() {
-        let Ok(now) = capture(true) else {
+        let Ok(now) = capture(true, None) else {
             // No interactive desktop (locked screen or a service session).
             eprintln!("screen not capturable here");
             return;
