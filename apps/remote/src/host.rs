@@ -6,7 +6,10 @@
 
 use std::{
     collections::HashSet,
+    fs,
+    io::Write,
     net::TcpStream,
+    path::{Path, PathBuf},
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
@@ -16,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use harbor_crypto::Identity;
 use harbor_link::{
     channel::LinkStats,
@@ -24,7 +27,7 @@ use harbor_link::{
     client::{self, Incoming},
     input::Input,
     password,
-    session::{HostMessage, ViewerMessage},
+    session::{self, HostMessage, ViewerMessage},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
@@ -284,6 +287,95 @@ fn ask_consent(peer: &str) -> bool {
     answer == IDYES
 }
 
+/// Refuse a file offer bigger than this outright, before even asking.
+const MAX_INCOMING_FILE: u64 = 500 * 1024 * 1024;
+
+/// A file being written to disk as its chunks arrive.
+struct IncomingFile {
+    file: fs::File,
+    expected: u64,
+    written: u64,
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    format!("{size:.1} {}", UNITS[unit])
+}
+
+fn ask_file_consent(name: &str, size: u64) -> bool {
+    let text = wide(&format!(
+        "The connected viewer wants to save a file here:\n\n{name} ({})\n\n\
+         Only allow this if you are expecting it.\n\nAllow?",
+        human_size(size)
+    ));
+    let title = wide("Vatt: incoming file");
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    let answer = unsafe {
+        MessageBoxW(
+            ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
+}
+
+/// Where incoming files land: a clearly named folder under this user's own Downloads.
+fn incoming_files_dir() -> Result<PathBuf> {
+    let profile = std::env::var("USERPROFILE").context("no user profile folder")?;
+    Ok(PathBuf::from(profile)
+        .join("Downloads")
+        .join("Vatt received files"))
+}
+
+/// `name` with any path parts stripped, so a file can only ever land inside the
+/// destination folder, never above it.
+fn safe_file_name(name: &str) -> String {
+    Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("received_file")
+        .to_string()
+}
+
+/// `dir/name`, or `dir/name (2)`, `dir/name (3)`... if that is already taken.
+fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    if !path.exists() {
+        return path;
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    let ext = Path::new(name).extension().and_then(|e| e.to_str());
+    for n in 2.. {
+        let candidate = match ext {
+            Some(ext) => dir.join(format!("{stem} ({n}).{ext}")),
+            None => dir.join(format!("{stem} ({n})")),
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn create_incoming_file(name: &str) -> Result<fs::File> {
+    let dir = incoming_files_dir()?;
+    fs::create_dir_all(&dir).context("cannot create the destination folder")?;
+    let path = unique_path(&dir, &safe_file_name(name));
+    fs::File::create(&path).context("cannot create the file")
+}
+
 fn post(sender: &Sender, message: HostMessage) -> Result<()> {
     sender.send(message.lane(), message.encode())
 }
@@ -368,8 +460,9 @@ fn session_body(
                 .collect(),
         ),
     )?;
-    // The viewer never sends screen data; camera pictures are bounded.
-    receiver.set_limit(Lane::Bulk, 0);
+    // The viewer never sends screen data on Bulk, only (optionally) a file's bytes;
+    // camera pictures on Media are bounded too.
+    receiver.set_limit(Lane::Bulk, session::MAX_FILE_CHUNK);
     receiver.set_limit(Lane::Media, 1024 * 1024);
     let drawn = Arc::new(AtomicU64::new(0));
     let input_drawn = drawn.clone();
@@ -798,7 +891,10 @@ impl Media {
             // Intercepted in `input_loop` before it reaches here.
             ViewerMessage::Input(_)
             | ViewerMessage::Clipboard(_)
-            | ViewerMessage::SelectMonitor(_) => {}
+            | ViewerMessage::SelectMonitor(_)
+            | ViewerMessage::FileOffer { .. }
+            | ViewerMessage::FileChunk(_)
+            | ViewerMessage::FileDone => {}
         }
     }
 }
@@ -812,6 +908,7 @@ fn input_loop(
     monitor_choice: &AtomicU8,
 ) -> Result<()> {
     let mut held = Held::default();
+    let mut incoming_file: Option<IncomingFile> = None;
     let result = loop {
         let message = match receiver
             .receive()
@@ -823,7 +920,7 @@ fn input_loop(
         let input = match message {
             ViewerMessage::Input(input) => input,
             // Treated like input: only the viewer in control may change what is on the
-            // clipboard here.
+            // clipboard here, or save a file here at all.
             ViewerMessage::Clipboard(text) => {
                 if *CONTROLLER.lock().unwrap() == Some(id) {
                     crate::clipboard::write_text(&text);
@@ -833,6 +930,41 @@ fn input_loop(
             // Only affects this viewer's own picture, so no control check is needed.
             ViewerMessage::SelectMonitor(choice) => {
                 monitor_choice.store(choice, Ordering::Relaxed);
+                continue;
+            }
+            ViewerMessage::FileOffer { name, size } => {
+                let allowed = *CONTROLLER.lock().unwrap() == Some(id)
+                    && size <= MAX_INCOMING_FILE
+                    && ask_file_consent(&name, size);
+                incoming_file = allowed
+                    .then(|| create_incoming_file(&name))
+                    .and_then(Result::ok)
+                    .map(|file| IncomingFile {
+                        file,
+                        expected: size,
+                        written: 0,
+                    });
+                let _ = post(
+                    &media.sender,
+                    HostMessage::FileAnswer(incoming_file.is_some()),
+                );
+                continue;
+            }
+            ViewerMessage::FileChunk(bytes) => {
+                if let Some(incoming) = incoming_file.as_mut() {
+                    if incoming.file.write_all(&bytes).is_ok() {
+                        incoming.written += bytes.len() as u64;
+                    } else {
+                        incoming_file = None;
+                    }
+                }
+                continue;
+            }
+            ViewerMessage::FileDone => {
+                if let Some(incoming) = incoming_file.take() {
+                    let ok = incoming.written == incoming.expected;
+                    let _ = post(&media.sender, HostMessage::FileResult(ok));
+                }
                 continue;
             }
             other => {

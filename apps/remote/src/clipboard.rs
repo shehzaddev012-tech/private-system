@@ -31,12 +31,30 @@ pub fn watch(window: HWND) {
     unsafe { AddClipboardFormatListener(window) };
 }
 
+/// Windows briefly holds the clipboard locked after any change (its own clipboard
+/// history service, or just another app mid-copy), so a single failed open does not
+/// mean it is unavailable.
+///
+/// # Safety
+/// `CloseClipboard` must be called exactly once if this returns `true`.
+unsafe fn open_clipboard() -> bool {
+    for attempt in 0..5 {
+        if OpenClipboard(ptr::null_mut()) != 0 {
+            return true;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    false
+}
+
 /// The clipboard's text, if that is what is on it.
 pub fn read_text() -> Option<String> {
     // SAFETY: `OpenClipboard`/`CloseClipboard` are balanced; the locked pointer is only
     // read while locked.
     unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
+        if !open_clipboard() {
             return None;
         }
         let handle = GetClipboardData(CF_UNICODETEXT);
@@ -72,7 +90,7 @@ pub fn write_text(text: &str) {
     // clipboard; ownership passes to the system once `SetClipboardData` succeeds, so it
     // is freed here only when that handoff itself fails.
     unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
+        if !open_clipboard() {
             return;
         }
         EmptyClipboard();
@@ -117,7 +135,7 @@ mod tests {
         let bytes = wide.len() * std::mem::size_of::<u16>();
         // SAFETY: same pattern as `write_text`, minus the sync guard.
         unsafe {
-            assert_ne!(OpenClipboard(ptr::null_mut()), 0);
+            assert!(open_clipboard(), "clipboard never became available");
             EmptyClipboard();
             let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
             let locked = GlobalLock(handle).cast::<u16>();

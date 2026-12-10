@@ -3,7 +3,7 @@
 //! Every message starts with a kind byte. Integers are big-endian. Decoding is strict:
 //! anything malformed is an error, and the caller ends the session.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 
 use crate::{channel::Lane, input::Input};
 
@@ -46,6 +46,11 @@ pub enum HostMessage {
     /// The host's monitors (width, height each), sent once per session so the viewer can
     /// offer to show just one instead of all of them combined.
     Monitors(Vec<(u16, u16)>),
+    /// Whether an offered file was accepted and should now be sent.
+    FileAnswer(bool),
+    /// The file just received was written out completely (`true`) or something went
+    /// wrong partway through (`false`); either way the transfer is over.
+    FileResult(bool),
 }
 
 /// Viewer to host.
@@ -66,6 +71,12 @@ pub enum ViewerMessage {
     /// Which of the host's monitors to show from now on: 0 = all combined, else that
     /// monitor alone (1-indexed, matching the order of [`HostMessage::Monitors`]).
     SelectMonitor(u8),
+    /// A file is about to be sent: its name (just the base name, no path) and size.
+    FileOffer { name: String, size: u64 },
+    /// A piece of the offered file's bytes, in order.
+    FileChunk(Vec<u8>),
+    /// Every piece of the offered file has been sent.
+    FileDone,
 }
 
 const ANSWER: u8 = 0x10;
@@ -78,6 +89,8 @@ const NOTICE: u8 = 0x16;
 const STATS: u8 = 0x17;
 const HOST_CLIPBOARD: u8 = 0x18;
 const MONITORS: u8 = 0x19;
+const FILE_ANSWER: u8 = 0x1A;
+const FILE_RESULT: u8 = 0x1B;
 
 const INPUT: u8 = 0x01;
 const MIC: u8 = 0x02;
@@ -86,11 +99,18 @@ const WANT_SOUND: u8 = 0x04;
 const CAMERA_OFF: u8 = 0x05;
 const VIEWER_CLIPBOARD: u8 = 0x06;
 const SELECT_MONITOR: u8 = 0x07;
+const FILE_OFFER: u8 = 0x08;
+const FILE_CHUNK: u8 = 0x09;
+const FILE_DONE: u8 = 0x0A;
 
 /// Largest pointer image accepted (pixels per side).
 pub const MAX_CURSOR_SIDE: u16 = 128;
 /// Longest clipboard text accepted either way, in bytes.
 pub const MAX_CLIPBOARD: usize = 256 * 1024;
+/// Longest file name accepted, in bytes.
+pub const MAX_FILE_NAME: usize = 1024;
+/// Largest single chunk of file data accepted.
+pub const MAX_FILE_CHUNK: usize = 1024 * 1024;
 
 fn u16_at(data: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([data[at], data[at + 1]])
@@ -157,6 +177,8 @@ impl HostMessage {
                 }
                 out
             }
+            Self::FileAnswer(yes) => vec![FILE_ANSWER, u8::from(*yes)],
+            Self::FileResult(ok) => vec![FILE_RESULT, u8::from(*ok)],
         }
     }
 
@@ -225,6 +247,8 @@ impl HostMessage {
                         .collect(),
                 )
             }
+            FILE_ANSWER if body.len() == 1 => Self::FileAnswer(body[0] == 1),
+            FILE_RESULT if body.len() == 1 => Self::FileResult(body[0] == 1),
             _ => bail!("unknown message from the host"),
         })
     }
@@ -236,6 +260,10 @@ impl ViewerMessage {
         match self {
             Self::Mic(_) => Lane::Audio,
             Self::Camera(_) => Lane::Media,
+            // Never dropped and ordered, like the screen frames that travel the other
+            // way on this same lane; the host only ever accepts it from a viewer while
+            // a file transfer is actually in progress.
+            Self::FileChunk(_) => Lane::Bulk,
             _ => Lane::Control,
         }
     }
@@ -250,6 +278,15 @@ impl ViewerMessage {
             Self::CameraOff => vec![CAMERA_OFF],
             Self::Clipboard(text) => [&[VIEWER_CLIPBOARD][..], text.as_bytes()].concat(),
             Self::SelectMonitor(choice) => vec![SELECT_MONITOR, *choice],
+            Self::FileOffer { name, size } => {
+                let mut out = vec![FILE_OFFER];
+                out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(&size.to_be_bytes());
+                out
+            }
+            Self::FileChunk(data) => [&[FILE_CHUNK][..], data].concat(),
+            Self::FileDone => vec![FILE_DONE],
         }
     }
 
@@ -268,6 +305,22 @@ impl ViewerMessage {
                 Self::Clipboard(String::from_utf8_lossy(body).into_owned())
             }
             SELECT_MONITOR if body.len() == 1 => Self::SelectMonitor(body[0]),
+            FILE_OFFER if body.len() >= 2 => {
+                let name_len = usize::from(u16_at(body, 0));
+                ensure!(
+                    name_len <= MAX_FILE_NAME && body.len() == 2 + name_len + 8,
+                    "bad file offer"
+                );
+                let name = String::from_utf8(body[2..2 + name_len].to_vec())
+                    .map_err(|_| anyhow!("bad file name"))?;
+                let size_at = 2 + name_len;
+                let size = u64::from_be_bytes(body[size_at..size_at + 8].try_into().unwrap());
+                Self::FileOffer { name, size }
+            }
+            FILE_CHUNK if !body.is_empty() && body.len() <= MAX_FILE_CHUNK => {
+                Self::FileChunk(body.to_vec())
+            }
+            FILE_DONE if body.is_empty() => Self::FileDone,
             _ => bail!("unknown message from the viewer"),
         })
     }
@@ -307,6 +360,10 @@ mod tests {
             HostMessage::Clipboard("copied at the host".into()),
             HostMessage::Monitors(vec![(1920, 1080), (2560, 1440)]),
             HostMessage::Monitors(vec![]),
+            HostMessage::FileAnswer(true),
+            HostMessage::FileAnswer(false),
+            HostMessage::FileResult(true),
+            HostMessage::FileResult(false),
         ] {
             assert_eq!(HostMessage::decode(&message.encode()).unwrap(), message);
         }
@@ -325,10 +382,21 @@ mod tests {
             ViewerMessage::Clipboard("copied at the viewer".into()),
             ViewerMessage::SelectMonitor(0),
             ViewerMessage::SelectMonitor(2),
+            ViewerMessage::FileOffer {
+                name: "report.pdf".into(),
+                size: 123_456,
+            },
+            ViewerMessage::FileOffer {
+                name: String::new(),
+                size: 0,
+            },
+            ViewerMessage::FileChunk(vec![1, 2, 3, 4]),
+            ViewerMessage::FileDone,
         ] {
             assert_eq!(ViewerMessage::decode(&message.encode()).unwrap(), message);
         }
         assert_eq!(ViewerMessage::Camera(vec![1]).lane(), Lane::Media);
+        assert_eq!(ViewerMessage::FileChunk(vec![1]).lane(), Lane::Bulk);
     }
 
     #[test]
@@ -342,6 +410,10 @@ mod tests {
         // Claims two monitors but only gives one's worth of bytes.
         assert!(HostMessage::decode(&[MONITORS, 2, 0, 1, 0, 2]).is_err());
         assert!(ViewerMessage::decode(&[SELECT_MONITOR]).is_err());
+        // Claims a 10-byte name but only gives 3.
+        assert!(ViewerMessage::decode(&[FILE_OFFER, 0, 10, b'a', b'b', b'c']).is_err());
+        assert!(ViewerMessage::decode(&[FILE_CHUNK]).is_err());
+        assert!(ViewerMessage::decode(&[FILE_DONE, 0]).is_err());
         // Pointer image claiming 200x200.
         let mut shape = vec![CURSOR_SHAPE, 0, 0, 0, 1, 0, 200, 0, 200, 0, 0, 0, 0];
         shape.extend(vec![0; 200 * 200 * 4]);

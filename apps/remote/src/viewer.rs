@@ -5,7 +5,9 @@
 //! and failures are reported to the parent as lines on stdout.
 
 use std::{
-    io::{BufRead, Write},
+    fs,
+    io::{BufRead, Read, Write},
+    path::PathBuf,
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering},
@@ -31,6 +33,7 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{
             GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_MENU, VK_RETURN,
         },
+        Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
         WindowsAndMessaging::*,
     },
 };
@@ -91,6 +94,27 @@ static MONITOR_CHOICE: AtomicU8 = AtomicU8::new(0);
 static MONITOR_BUTTON: AtomicIsize = AtomicIsize::new(0);
 /// Height of the control strip above the picture, in 96-dpi pixels.
 const TOOLBAR_HEIGHT: i32 = 34;
+
+/// Reply from the host about the one file transfer that may be in progress at a time.
+enum FileEvent {
+    Answer(bool),
+    Result(bool),
+}
+/// Set while a file is being offered or sent; the receiver thread forwards the host's
+/// replies here so the sending thread does not have to poll.
+static FILE_EVENTS: Mutex<Option<mpsc::Sender<FileEvent>>> = Mutex::new(None);
+/// A clone of the real link sender, so the file-sending thread can watch how much of
+/// its own data is still queued and pace itself without crowding out input.
+static LINK_SENDER: OnceLock<channel::Sender> = OnceLock::new();
+/// A file is already being sent; a second drop is ignored until it finishes.
+static FILE_SENDING: AtomicBool = AtomicBool::new(false);
+/// Refuse to even offer a file bigger than this.
+const MAX_OUTGOING_FILE: u64 = 500 * 1024 * 1024;
+/// Bytes read and sent per `ViewerMessage::FileChunk`.
+const FILE_CHUNK_SIZE: usize = 64 * 1024;
+/// Stop queueing more chunks once this many bytes of this transfer are still unsent, so
+/// a large file never crowds out mouse and keyboard input on the same connection.
+const FILE_BACKLOG_LIMIT: usize = 512 * 1024;
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -176,6 +200,7 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
     OUTGOING
         .set(queue)
         .map_err(|_| anyhow!("viewer already running"))?;
+    let _ = LINK_SENDER.set(sender.clone());
 
     thread::spawn(move || loop {
         let first = match outgoing.recv_timeout(KEEPALIVE) {
@@ -313,6 +338,16 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
                     MONITOR_COUNT.store(list.len().min(255) as u8, Ordering::Relaxed);
                     post(WM_MONITORS);
                 }
+                HostMessage::FileAnswer(ok) => {
+                    if let Some(tx) = FILE_EVENTS.lock().unwrap().as_ref() {
+                        let _ = tx.send(FileEvent::Answer(ok));
+                    }
+                }
+                HostMessage::FileResult(ok) => {
+                    if let Some(tx) = FILE_EVENTS.lock().unwrap().as_ref() {
+                        let _ = tx.send(FileEvent::Result(ok));
+                    }
+                }
                 HostMessage::Answer(_) => {}
             }
         }
@@ -360,6 +395,8 @@ fn create_window(title_text: &str) -> Result<HWND> {
         );
         ensure!(!window.is_null(), "could not open the viewer window");
         clipboard::watch(window);
+        // Drop a file onto the window to send it to the host.
+        DragAcceptFiles(window, 1);
         Ok(window)
     }
 }
@@ -713,6 +750,99 @@ fn toggle_mic() -> bool {
     }
 }
 
+/// Shown the same way a `Notice` from the host would be: merged into the status line
+/// for a while.
+fn show_file_status(text: String) {
+    if let Ok(mut notice) = NOTICE.lock() {
+        *notice = Some((text.clone(), std::time::Instant::now()));
+    }
+    set_status(text);
+    if let Some((_, _, status, _)) = TOOLBAR.get() {
+        // SAFETY: a child window of the viewer, posted to from any thread.
+        unsafe { PostMessageW(*status as HWND, WM_STATUS, 0, 0) };
+    }
+}
+
+/// Send `path` to the host, asking first. Runs on its own thread; `send_message` and
+/// `LINK_SENDER` are used directly since nothing here needs the main message loop.
+fn send_file(path: PathBuf) {
+    if FILE_SENDING.swap(true, Ordering::SeqCst) {
+        show_file_status("Already sending a file: wait for it to finish first.".into());
+        return;
+    }
+    thread::spawn(move || {
+        let result = send_file_inner(&path);
+        FILE_SENDING.store(false, Ordering::SeqCst);
+        *FILE_EVENTS.lock().unwrap() = None;
+        if let Err(error) = result {
+            show_file_status(format!("Could not send the file: {error:#}"));
+        }
+    });
+}
+
+fn send_file_inner(path: &std::path::Path) -> Result<()> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| anyhow!("not a file"))?;
+    let size = fs::metadata(path).context("cannot read the file")?.len();
+    ensure!(
+        size <= MAX_OUTGOING_FILE,
+        "that file is larger than the {} limit",
+        MAX_OUTGOING_FILE / (1024 * 1024)
+    );
+    let (events_tx, events_rx) = mpsc::channel();
+    *FILE_EVENTS.lock().unwrap() = Some(events_tx);
+
+    show_file_status(format!("Asking to send {name}..."));
+    send_message(ViewerMessage::FileOffer {
+        name: name.clone(),
+        size,
+    });
+    match events_rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(FileEvent::Answer(true)) => {}
+        Ok(FileEvent::Answer(false)) => {
+            show_file_status(format!("{name}: the other person declined."));
+            return Ok(());
+        }
+        _ => {
+            show_file_status(format!("{name}: no answer from the other computer."));
+            return Ok(());
+        }
+    }
+
+    let sender = LINK_SENDER.get().ok_or_else(|| anyhow!("not connected"))?;
+    let mut file = fs::File::open(path).context("cannot open the file")?;
+    let mut buffer = vec![0u8; FILE_CHUNK_SIZE];
+    let mut sent = 0u64;
+    let mut last_shown = std::time::Instant::now();
+    loop {
+        let read = file.read(&mut buffer).context("cannot read the file")?;
+        if read == 0 {
+            break;
+        }
+        while sender.stats().queued_bulk > FILE_BACKLOG_LIMIT {
+            thread::sleep(Duration::from_millis(20));
+        }
+        send_message(ViewerMessage::FileChunk(buffer[..read].to_vec()));
+        sent += read as u64;
+        if last_shown.elapsed() > Duration::from_millis(250) {
+            last_shown = std::time::Instant::now();
+            show_file_status(format!("Sending {name}: {}%", sent * 100 / size.max(1)));
+        }
+    }
+    send_message(ViewerMessage::FileDone);
+
+    match events_rx.recv_timeout(Duration::from_secs(120)) {
+        Ok(FileEvent::Result(true)) => show_file_status(format!("{name}: sent.")),
+        Ok(FileEvent::Result(false)) => {
+            show_file_status(format!("{name}: the other computer could not save it."))
+        }
+        _ => show_file_status(format!("{name}: no confirmation from the other computer.")),
+    }
+    Ok(())
+}
+
 /// # Safety
 /// `window` must be valid.
 unsafe fn over_picture(window: HWND) -> bool {
@@ -837,6 +967,17 @@ unsafe extern "system" fn window_proc(
         WM_CLIPBOARDUPDATE => {
             if let Some(text) = clipboard::changed_locally() {
                 send_message(ViewerMessage::Clipboard(text));
+            }
+        }
+        WM_DROPFILES => {
+            let drop = wparam as HDROP;
+            let mut buffer = [0u16; 260];
+            let len = DragQueryFileW(drop, 0, buffer.as_mut_ptr(), buffer.len() as u32);
+            DragFinish(drop);
+            if len > 0 {
+                send_file(PathBuf::from(String::from_utf16_lossy(
+                    &buffer[..len as usize],
+                )));
             }
         }
         WM_MONITORS => {
