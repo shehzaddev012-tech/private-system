@@ -151,6 +151,31 @@ pub fn forget_peer() -> Result<()> {
         .context("cannot forget this peer")
 }
 
+/// Recent connections kept, most recent first.
+const MAX_RECENT: usize = 5;
+
+fn recent_path() -> PathBuf {
+    dir().join("recent.txt")
+}
+
+/// IDs connected to recently (not the passwords, which are never written in plain
+/// text), most recent first, for a quick pick list on the connect form.
+pub fn recent_peers() -> Vec<String> {
+    fs::read_to_string(recent_path())
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Move `id` to the front of the recent list, adding it if new, and trim the rest.
+pub fn note_recent_peer(id: &str) -> Result<()> {
+    let mut recent = recent_peers();
+    recent.retain(|existing| existing != id);
+    recent.insert(0, id.to_string());
+    recent.truncate(MAX_RECENT);
+    fs::create_dir_all(dir()).context("cannot create settings folder")?;
+    fs::write(recent_path(), recent.join("\n")).context("cannot save recent connections")
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Vatt";
 
@@ -258,5 +283,22 @@ mod tests {
         if let Some((id, password)) = previous {
             remember_peer(&id, &password).unwrap();
         }
+    }
+
+    /// Noting a peer again moves it to the front instead of duplicating it, and the
+    /// list never grows past the cap.
+    #[test]
+    fn recent_peers_dedupe_reorder_and_cap() {
+        let previous = recent_peers();
+
+        for id in ["111", "222", "333", "444", "555", "666"] {
+            note_recent_peer(id).unwrap();
+        }
+        assert_eq!(recent_peers(), ["666", "555", "444", "333", "222"]);
+
+        note_recent_peer("444").unwrap();
+        assert_eq!(recent_peers(), ["444", "666", "555", "333", "222"]);
+
+        fs::write(recent_path(), previous.join("\n")).unwrap();
     }
 }

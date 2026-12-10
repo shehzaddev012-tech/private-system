@@ -510,13 +510,15 @@ unsafe fn build(
         bold,
     ));
     labels.push(m.make("STATIC", "Remote ID", 0, 0, 0, (414, 32, 200, 16), small));
+    // A combo box: type a new ID, or pick a recent one from the dropdown. The height
+    // covers the dropped-down list; Windows still draws the closed box at the top.
     let remote_id = m.make(
-        "EDIT",
+        "COMBOBOX",
         "",
-        ES_AUTOHSCROLL | tab,
+        (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32 | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_REMOTE_ID,
-        (414, 50, 338, 28),
+        (414, 50, 338, 160),
         normal,
     );
     labels.push(m.make("STATIC", "Password", 0, 0, 0, (414, 92, 200, 16), small));
@@ -592,12 +594,16 @@ unsafe fn build(
         normal,
     );
 
-    SendMessageW(remote_id as HWND, EM_SETLIMITTEXT, 15, 0);
+    SendMessageW(remote_id as HWND, CB_LIMITTEXT, 15, 0);
     SendMessageW(remote_pw as HWND, EM_SETLIMITTEXT, 20, 0);
     SendMessageW(set_pw as HWND, EM_SETLIMITTEXT, 20, 0);
     let cue = wide("Or choose your own (12 chars, no 0/1/O/I)");
     SendMessageW(set_pw as HWND, EM_SETCUEBANNER, 0, cue.as_ptr() as isize);
     set_text(hub, &shared.snapshot().hub);
+    for id in store::recent_peers() {
+        let text = wide(&id);
+        SendMessageW(remote_id as HWND, CB_ADDSTRING, 0, text.as_ptr() as isize);
+    }
     if let Some((id, password)) = store::remembered_peer() {
         set_text(remote_id, &id);
         set_text(remote_pw, &password);
@@ -964,6 +970,7 @@ unsafe fn on_command(window: HWND, id: usize) {
             } else {
                 let _ = store::forget_peer();
             }
+            let _ = store::note_recent_peer(&proto::format_id(remote));
             set_text(ui.remote_pw, "");
             start_viewer(ui.shared.clone(), view.hub, remote.to_string(), secret);
         }
