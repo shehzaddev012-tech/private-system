@@ -28,7 +28,8 @@ use windows_sys::Win32::{
         HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow},
         Input::KeyboardAndMouse::{EnableWindow, SetFocus},
         Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+            ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+            NOTIFYICONDATAW,
         },
         WindowsAndMessaging::*,
     },
@@ -72,6 +73,7 @@ const BM_SETCHECK: u32 = 0xF1;
 const BS_AUTOCHECKBOX: u32 = 3;
 const MENU_OPEN: usize = 201;
 const MENU_EXIT: usize = 202;
+const MENU_LOG: usize = 203;
 const WM_TRAY: u32 = WM_APP + 20;
 const EM_SETLIMITTEXT: u32 = 0xC5;
 
@@ -1016,6 +1018,7 @@ unsafe fn remove_tray(window: HWND) {
 unsafe fn tray_menu(window: HWND) {
     let menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, MENU_OPEN, wide("Open Vatt").as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_LOG, wide("View session log").as_ptr());
     AppendMenuW(
         menu,
         MF_STRING,
@@ -1039,6 +1042,18 @@ unsafe fn tray_menu(window: HWND) {
         MENU_OPEN => {
             ShowWindow(window, SW_SHOW);
             SetForegroundWindow(window);
+        }
+        MENU_LOG => {
+            let path = wide(&store::log_file_path().to_string_lossy());
+            let verb = wide("open");
+            ShellExecuteW(
+                window,
+                verb.as_ptr(),
+                path.as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+            );
         }
         MENU_EXIT => {
             DestroyWindow(window);

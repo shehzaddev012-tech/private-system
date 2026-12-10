@@ -176,6 +176,58 @@ pub fn note_recent_peer(id: &str) -> Result<()> {
     fs::write(recent_path(), recent.join("\n")).context("cannot save recent connections")
 }
 
+fn log_path() -> PathBuf {
+    dir().join("sessions.txt")
+}
+
+/// Where the session log lives, so it can be opened in a text viewer.
+pub fn log_file_path() -> PathBuf {
+    log_path()
+}
+
+/// Oldest entries are dropped once the log grows past this many lines.
+const MAX_LOG_LINES: usize = 500;
+
+fn now_local_string() -> String {
+    use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+    let mut now: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: a correctly sized, zero-initialised struct that the call fills in.
+    unsafe { GetLocalTime(&mut now) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute
+    )
+}
+
+fn append_log(line: &str) -> Result<()> {
+    fs::create_dir_all(dir()).context("cannot create settings folder")?;
+    let mut lines: Vec<String> = fs::read_to_string(log_path())
+        .map(|text| text.lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    lines.push(line.to_string());
+    if lines.len() > MAX_LOG_LINES {
+        let excess = lines.len() - MAX_LOG_LINES;
+        lines.drain(0..excess);
+    }
+    fs::write(log_path(), lines.join("\n")).context("cannot write the session log")
+}
+
+/// Record that `peer` connected and stayed for about `minutes` minutes.
+pub fn log_session(peer: &str, minutes: u64) -> Result<()> {
+    append_log(&format!(
+        "{}  connected from {peer}, {minutes} min",
+        now_local_string()
+    ))
+}
+
+/// Record that a connection attempt from `peer` was declined.
+pub fn log_declined(peer: &str) -> Result<()> {
+    append_log(&format!(
+        "{}  declined a connection from {peer}",
+        now_local_string()
+    ))
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Vatt";
 
@@ -300,5 +352,37 @@ mod tests {
         assert_eq!(recent_peers(), ["444", "666", "555", "333", "222"]);
 
         fs::write(recent_path(), previous.join("\n")).unwrap();
+    }
+
+    /// Both kinds of entry land in the log, newest last, and old entries are trimmed
+    /// once it grows past the cap.
+    #[test]
+    fn session_log_records_entries_and_caps_its_length() {
+        let previous = fs::read_to_string(log_path()).unwrap_or_default();
+
+        log_session("1.2.3.4", 5).unwrap();
+        log_declined("9.9.9.9").unwrap();
+        let text = fs::read_to_string(log_path()).unwrap();
+        assert!(text
+            .lines()
+            .next_back()
+            .unwrap()
+            .contains("declined a connection from 9.9.9.9"));
+        let connected_line = text
+            .lines()
+            .rev()
+            .find(|line| line.contains("1.2.3.4"))
+            .unwrap();
+        assert!(connected_line.contains("connected from 1.2.3.4, 5 min"));
+
+        for _ in 0..MAX_LOG_LINES {
+            log_session("5.5.5.5", 0).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(log_path()).unwrap().lines().count(),
+            MAX_LOG_LINES
+        );
+
+        fs::write(log_path(), previous).unwrap();
     }
 }

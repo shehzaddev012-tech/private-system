@@ -260,10 +260,13 @@ fn handle(
         let _ = post(&sender, HostMessage::Answer(false));
         flush(&sender);
         channel::close(&watcher);
+        let _ = store::log_declined(&peer);
         return Err(anyhow!("you declined a connection from {peer}"));
     }
     shared.update(|v| v.notice.clear());
+    let started = Instant::now();
     let outcome = session(sender, receiver, watcher, &peer);
+    let _ = store::log_session(&peer, started.elapsed().as_secs() / 60);
     // A session happened (consent was given), so a one-time password has been used.
     if shared.snapshot().one_time_password {
         if let Ok(fresh) = store::new_password() {
