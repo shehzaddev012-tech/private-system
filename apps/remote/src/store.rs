@@ -280,6 +280,24 @@ pub fn forget_account_session() -> Result<()> {
     keys().remove("account_session").context("cannot sign out")
 }
 
+/// This computer's enrollment as a remote-desktop device, once signed in and enrolled.
+pub fn device_enrollment() -> Option<(String, String)> {
+    let bytes = keys().load("device_enrollment").ok()??;
+    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    let (id, fingerprint) = text.split_once('\n')?;
+    Some((id.to_string(), fingerprint.to_string()))
+}
+
+/// Remember this computer's device id and key fingerprint.
+pub fn save_device_enrollment(device_id: &str, fingerprint: &str) -> Result<()> {
+    keys()
+        .store(
+            "device_enrollment",
+            format!("{device_id}\n{fingerprint}").as_bytes(),
+        )
+        .context("cannot save the device enrollment")
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Sky Bridge";
 

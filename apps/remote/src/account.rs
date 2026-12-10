@@ -9,7 +9,8 @@
 
 use anyhow::{anyhow, ensure, Context, Result};
 use harbor_proto::api::{
-    ClientDeviceRegistration, LoginCompleteRequest, LoginRequest, LoginResponse, LoginStep,
+    ClientDeviceRegistration, CreateEnrollmentTokenRequest, EnrollRequest, EnrollResponse,
+    EnrollmentTokenResponse, LoginCompleteRequest, LoginRequest, LoginResponse, LoginStep,
     TokenResponse, TotpVerifyRequest,
 };
 
@@ -27,6 +28,22 @@ fn post_json<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     body: &T,
 ) -> Result<R> {
     let response = ureq::post(&url(base, path))
+        .send_json(body)
+        .map_err(describe)?;
+    response
+        .into_json::<R>()
+        .context("the account server sent back something unexpected")
+}
+
+/// Like [`post_json`], but with the signed-in account's bearer token attached.
+fn post_json_auth<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    base: &str,
+    path: &str,
+    access_token: &str,
+    body: &T,
+) -> Result<R> {
+    let response = ureq::post(&url(base, path))
+        .set("Authorization", &format!("Bearer {access_token}"))
         .send_json(body)
         .map_err(describe)?;
     response
@@ -126,3 +143,40 @@ pub fn sign_in(base: &str, email: &str, password: &str, totp: Option<&str>) -> R
 /// The exact message [`sign_in`] fails with when an authenticator code is needed, so the
 /// caller can show a code field and call it again.
 pub const NEEDS_TOTP: &str = "this account needs the 6-digit authenticator code";
+
+/// Register this computer as a remote-desktop device under the signed-in account, so it
+/// can eventually be reached by ID or password. Needs an administrator account, since
+/// only an administrator may create the one-time enrollment token this uses; returns the
+/// key fingerprint to show once enrolled.
+pub fn enroll_this_device(base: &str) -> Result<String> {
+    let session =
+        crate::store::account_session().ok_or_else(|| anyhow!("sign in to an account first"))?;
+    let identity = crate::store::identity()?;
+
+    let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
+    let token: EnrollmentTokenResponse = post_json_auth(
+        base,
+        "/devices/enrollment-tokens",
+        &session.access_token,
+        &CreateEnrollmentTokenRequest {
+            name_hint: Some(hostname.clone()),
+            group_id: None,
+            ttl_secs: Some(300),
+        },
+    )
+    .context("could not create an enrollment token (an administrator account is needed)")?;
+
+    let enrolled: EnrollResponse = post_json(
+        base,
+        "/devices/enroll",
+        &EnrollRequest {
+            token: token.token,
+            keys: identity.public(),
+            hw_info: serde_json::json!({ "os": "windows", "hostname": hostname }),
+            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+    )?;
+
+    crate::store::save_device_enrollment(&enrolled.device_id.to_string(), &enrolled.fingerprint)?;
+    Ok(enrolled.fingerprint)
+}
