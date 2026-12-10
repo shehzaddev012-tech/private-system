@@ -7,6 +7,8 @@ mod account;
 #[cfg(windows)]
 mod clipboard;
 #[cfg(windows)]
+mod device_channel;
+#[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod screen;

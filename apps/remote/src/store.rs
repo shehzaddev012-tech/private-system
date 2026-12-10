@@ -298,6 +298,13 @@ pub fn save_device_enrollment(device_id: &str, fingerprint: &str) -> Result<()> 
         .context("cannot save the device enrollment")
 }
 
+/// Forget this computer's device enrollment, e.g. after the control plane revokes it.
+pub fn forget_device_enrollment() -> Result<()> {
+    keys()
+        .remove("device_enrollment")
+        .context("cannot clear the device enrollment")
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "Sky Bridge";
 

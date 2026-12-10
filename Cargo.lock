@@ -1506,7 +1506,9 @@ dependencies = [
  "jpeg-encoder",
  "serde",
  "serde_json",
+ "tungstenite 0.26.2",
  "ureq",
+ "uuid",
  "windows-sys 0.59.0",
  "zeroize",
  "zune-jpeg",
@@ -3286,6 +3288,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustls-native-certs"
+version = "0.8.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a073f5dc7469f984c52ad2752b63b0807745133b6de880b7b64c1ac4c48aec4"
+dependencies = [
+ "openssl-probe",
+ "rustls-pki-types",
+ "schannel",
+ "security-framework",
+]
+
+[[package]]
 name = "rustls-pki-types"
 version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4454,6 +4468,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "rustls",
+ "rustls-native-certs",
  "rustls-pki-types",
  "sha1",
  "thiserror 2.0.21",

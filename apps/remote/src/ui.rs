@@ -252,6 +252,7 @@ pub fn run() -> i32 {
         if !std::env::args().any(|a| a == "--tray") {
             ShowWindow(window, SW_SHOW);
         }
+        crate::device_channel::start(shared.clone());
         host::start(shared);
 
         let mut msg: MSG = std::mem::zeroed();
@@ -722,6 +723,15 @@ unsafe fn copy_text(window: HWND, text: &str) {
         }
     }
     CloseClipboard();
+}
+
+/// Starts a viewer session using a hub ID and password handed back by the control
+/// plane, after it brokered consent for an account-authorized connection. Called from
+/// the sign-in window.
+pub fn connect_via_account(id: String, secret: String) {
+    let Some(ui) = UI.get() else { return };
+    let hub = ui.shared.snapshot().hub;
+    start_viewer(ui.shared.clone(), hub, id, secret);
 }
 
 fn start_viewer(shared: Arc<Shared>, hub: String, id: String, secret: String) {

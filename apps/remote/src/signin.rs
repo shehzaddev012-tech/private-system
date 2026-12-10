@@ -16,6 +16,8 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
 };
 
+use harbor_proto::api::DeviceDto;
+
 use crate::{account, store};
 
 // Not exported by the Win32_UI_WindowsAndMessaging feature of windows-sys.
@@ -32,9 +34,12 @@ const ID_GO: usize = 305;
 const ID_SIGN_OUT: usize = 306;
 const ID_ENROLL: usize = 307;
 const ID_LIST_DEVICES: usize = 308;
+const ID_CONNECT_DEVICE: usize = 309;
+const ID_CONNECT: usize = 310;
 const WM_SIGNIN_DONE: u32 = WM_APP + 1;
 const WM_ENROLL_DONE: u32 = WM_APP + 2;
 const WM_LIST_DONE: u32 = WM_APP + 3;
+const WM_CONNECT_DONE: u32 = WM_APP + 4;
 
 struct Controls {
     window: isize,
@@ -47,6 +52,8 @@ struct Controls {
     sign_out: isize,
     enroll: isize,
     list_devices: isize,
+    connect_device: isize,
+    connect: isize,
     status: isize,
 }
 
@@ -55,6 +62,9 @@ static CONTROLS: OnceLock<Controls> = OnceLock::new();
 static AWAITING_CODE: AtomicBool = AtomicBool::new(false);
 static RESULT_TEXT: Mutex<String> = Mutex::new(String::new());
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// The devices from the last successful [`ID_LIST_DEVICES`], in the order shown, so
+/// Connect can look one up by the number typed next to it.
+static DEVICES: Mutex<Vec<DeviceDto>> = Mutex::new(Vec::new());
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
@@ -107,7 +117,7 @@ fn run() {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             340,
-            380,
+            440,
             ptr::null_mut(),
             ptr::null_mut(),
             instance,
@@ -232,10 +242,42 @@ unsafe fn build(window: HWND) {
         208,
         28,
     );
-    let status = make("STATIC", "", 0, 0, 12, 270, 300, 100);
+    make(
+        "STATIC",
+        "Connect to device # (see list below)",
+        0,
+        0,
+        12,
+        266,
+        300,
+        16,
+    );
+    let connect_device = make(
+        "EDIT",
+        "",
+        ES_AUTOHSCROLL | WS_TABSTOP_BIT,
+        ID_CONNECT_DEVICE,
+        12,
+        284,
+        60,
+        24,
+    );
+    let connect = make(
+        "BUTTON",
+        "Connect",
+        WS_TABSTOP_BIT,
+        ID_CONNECT,
+        80,
+        284,
+        140,
+        28,
+    );
+    let status = make("STATIC", "", 0, 0, 12, 320, 300, 100);
     ShowWindow(sign_out as HWND, SW_HIDE);
     ShowWindow(enroll as HWND, SW_HIDE);
     ShowWindow(list_devices as HWND, SW_HIDE);
+    ShowWindow(connect_device as HWND, SW_HIDE);
+    ShowWindow(connect as HWND, SW_HIDE);
     let mut status_text = String::new();
     if let Some(session) = store::account_session() {
         set_text(email, &session.email);
@@ -243,6 +285,8 @@ unsafe fn build(window: HWND) {
         ShowWindow(sign_out as HWND, SW_SHOW);
         ShowWindow(enroll as HWND, SW_SHOW);
         ShowWindow(list_devices as HWND, SW_SHOW);
+        ShowWindow(connect_device as HWND, SW_SHOW);
+        ShowWindow(connect as HWND, SW_SHOW);
     }
     if let Some((_, fingerprint)) = store::device_enrollment() {
         status_text.push_str(&format!("\nThis computer is enrolled ({fingerprint})."));
@@ -259,6 +303,8 @@ unsafe fn build(window: HWND) {
         sign_out,
         enroll,
         list_devices,
+        connect_device,
+        connect,
         status,
     });
 }
@@ -301,6 +347,28 @@ fn start_sign_in() {
     });
 }
 
+/// One numbered line per device, so Connect can look one up by the number typed next to
+/// it: "1. Name — online (fingerprint)".
+fn describe_numbered(devices: &[DeviceDto]) -> String {
+    if devices.is_empty() {
+        return "No devices enrolled yet.".to_string();
+    }
+    devices
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            format!(
+                "{}. {} — {} ({})",
+                i + 1,
+                d.name,
+                if d.online { "online" } else { "offline" },
+                d.fingerprint
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -332,6 +400,8 @@ unsafe extern "system" fn window_proc(
                     ShowWindow(controls.sign_out as HWND, SW_SHOW);
                     ShowWindow(controls.enroll as HWND, SW_SHOW);
                     ShowWindow(controls.list_devices as HWND, SW_SHOW);
+                    ShowWindow(controls.connect_device as HWND, SW_SHOW);
+                    ShowWindow(controls.connect as HWND, SW_SHOW);
                 }
             }
         }
@@ -343,6 +413,8 @@ unsafe extern "system" fn window_proc(
                 ShowWindow(controls.sign_out as HWND, SW_HIDE);
                 ShowWindow(controls.enroll as HWND, SW_HIDE);
                 ShowWindow(controls.list_devices as HWND, SW_HIDE);
+                ShowWindow(controls.connect_device as HWND, SW_HIDE);
+                ShowWindow(controls.connect as HWND, SW_HIDE);
             }
         }
         WM_COMMAND if wparam & 0xffff == ID_ENROLL => {
@@ -377,7 +449,11 @@ unsafe extern "system" fn window_proc(
                 let window = controls.window;
                 thread::spawn(move || {
                     let text = match account::list_devices(&base) {
-                        Ok(devices) => account::describe_devices(&devices),
+                        Ok(devices) => {
+                            let text = describe_numbered(&devices);
+                            *DEVICES.lock().unwrap() = devices;
+                            text
+                        }
                         Err(error) => format!("{error:#}"),
                     };
                     *RESULT_TEXT.lock().unwrap() = text;
@@ -391,6 +467,55 @@ unsafe extern "system" fn window_proc(
             if let Some(controls) = CONTROLS.get() {
                 set_text(controls.status, &RESULT_TEXT.lock().unwrap());
                 EnableWindow(controls.list_devices as HWND, 1);
+            }
+        }
+        WM_COMMAND if wparam & 0xffff == ID_CONNECT => {
+            if let Some(controls) = CONTROLS.get() {
+                let device = get_text(controls.connect_device)
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .and_then(|i| DEVICES.lock().unwrap().get(i).cloned());
+                match device {
+                    None => set_text(
+                        controls.status,
+                        "Type the device number from the list, then click Connect.",
+                    ),
+                    Some(device) => {
+                        EnableWindow(controls.connect as HWND, 0);
+                        set_text(controls.status, "Asking the device to connect...");
+                        let base = get_text(controls.server);
+                        let window = controls.window;
+                        thread::spawn(move || {
+                            let text = match account::request_session(&base, &device.id) {
+                                Ok(response) if response.accepted => {
+                                    match (response.hub_id, response.hub_password) {
+                                        (Some(id), Some(secret)) => {
+                                            crate::ui::connect_via_account(id, secret);
+                                            "Connecting...".to_string()
+                                        }
+                                        _ => "The device accepted but did not send connection \
+                                              details."
+                                            .to_string(),
+                                    }
+                                }
+                                Ok(_) => "The device declined the connection.".to_string(),
+                                Err(error) => format!("{error:#}"),
+                            };
+                            *RESULT_TEXT.lock().unwrap() = text;
+                            // SAFETY: posting to a window handle is thread-safe; a stale
+                            // handle fails harmlessly.
+                            unsafe { PostMessageW(window as HWND, WM_CONNECT_DONE, 0, 0) };
+                        });
+                    }
+                }
+            }
+        }
+        WM_CONNECT_DONE => {
+            if let Some(controls) = CONTROLS.get() {
+                set_text(controls.status, &RESULT_TEXT.lock().unwrap());
+                EnableWindow(controls.connect as HWND, 1);
             }
         }
         WM_CLOSE => {

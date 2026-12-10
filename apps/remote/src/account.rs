@@ -11,7 +11,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use harbor_proto::api::{
     ClientDeviceRegistration, CreateEnrollmentTokenRequest, DeviceDto, EnrollRequest,
     EnrollResponse, EnrollmentTokenResponse, LoginCompleteRequest, LoginRequest, LoginResponse,
-    LoginStep, TokenResponse, TotpVerifyRequest,
+    LoginStep, RequestSessionResponse, TokenResponse, TotpVerifyRequest,
 };
 
 fn url(base: &str, path: &str) -> String {
@@ -45,7 +45,7 @@ fn post_json_auth<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     let response = ureq::post(&url(base, path))
         .set("Authorization", &format!("Bearer {access_token}"))
         .send_json(body)
-        .map_err(describe)?;
+        .map_err(describe_auth)?;
     response
         .into_json::<R>()
         .context("the account server sent back something unexpected")
@@ -60,15 +60,32 @@ fn get_json_auth<R: serde::de::DeserializeOwned>(
     let response = ureq::get(&url(base, path))
         .set("Authorization", &format!("Bearer {access_token}"))
         .call()
-        .map_err(describe)?;
+        .map_err(describe_auth)?;
     response
         .into_json::<R>()
         .context("the account server sent back something unexpected")
 }
 
+/// For `/auth/login`, where a 401 means the email or password is wrong.
 fn describe(error: ureq::Error) -> anyhow::Error {
+    if let ureq::Error::Status(401, _) = error {
+        return anyhow!("the email or password is not right");
+    }
+    describe_common(error)
+}
+
+/// For bearer-authenticated calls, where a 401 means the sign-in has expired, not that a
+/// password was wrong; also forgets the stale session so the UI reflects it.
+fn describe_auth(error: ureq::Error) -> anyhow::Error {
+    if let ureq::Error::Status(401, _) = error {
+        let _ = crate::store::forget_account_session();
+        return anyhow!("your sign-in has expired; sign in again");
+    }
+    describe_common(error)
+}
+
+fn describe_common(error: ureq::Error) -> anyhow::Error {
     match error {
-        ureq::Error::Status(401, _) => anyhow!("the email or password is not right"),
         ureq::Error::Status(429, _) => anyhow!("too many attempts: wait a bit and try again"),
         ureq::Error::Status(code, response) => {
             let detail = response
@@ -196,6 +213,20 @@ pub fn enroll_this_device(base: &str) -> Result<String> {
     Ok(enrolled.fingerprint)
 }
 
+/// Asks the control plane to broker a session with an enrolled device: if it is online
+/// and the signed-in account may reach it, the person at that computer is asked to allow
+/// it, and this returns its current hub ID and password on success.
+pub fn request_session(base: &str, device_id: &uuid::Uuid) -> Result<RequestSessionResponse> {
+    let session =
+        crate::store::account_session().ok_or_else(|| anyhow!("sign in to an account first"))?;
+    post_json_auth(
+        base,
+        &format!("/devices/{device_id}/sessions"),
+        &session.access_token,
+        &serde_json::json!({}),
+    )
+}
+
 /// Every device enrolled under the signed-in account, newest first.
 pub fn list_devices(base: &str) -> Result<Vec<DeviceDto>> {
     let session =
@@ -203,23 +234,4 @@ pub fn list_devices(base: &str) -> Result<Vec<DeviceDto>> {
     let mut devices: Vec<DeviceDto> = get_json_auth(base, "/devices", &session.access_token)?;
     devices.sort_by_key(|d| std::cmp::Reverse(d.enrolled_at));
     Ok(devices)
-}
-
-/// One line per device: name, online/offline, fingerprint.
-pub fn describe_devices(devices: &[DeviceDto]) -> String {
-    if devices.is_empty() {
-        return "No devices enrolled yet.".to_string();
-    }
-    devices
-        .iter()
-        .map(|d| {
-            format!(
-                "{} — {} ({})",
-                d.name,
-                if d.online { "online" } else { "offline" },
-                d.fingerprint
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
