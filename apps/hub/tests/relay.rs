@@ -48,7 +48,7 @@ fn host_once(
     thread::spawn(move || {
         let incoming = link.next_incoming(&|| false)?;
         let stream = client::accept(&hub, &incoming.ticket)?;
-        let (sender, mut receiver) = channel::host_handshake(stream, &identity, &psk)?;
+        let (sender, mut receiver, _) = channel::host_handshake(stream, &identity, &psk)?;
         let (lane, message) = receiver.receive()?;
         sender.send(lane, message)?;
         Ok(())
@@ -57,7 +57,7 @@ fn host_once(
 
 fn view_and_echo(hub: &str, id: u32, psk: &[u8; 32]) -> Result<()> {
     let stream = client::view(hub, id)?;
-    let (sender, mut receiver) = channel::viewer_handshake(stream, psk)?;
+    let (sender, mut receiver) = channel::viewer_handshake(stream, &Identity::generate(), psk)?;
     let payload: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
     sender.send(Lane::Bulk, payload.clone())?;
     let (_, received) = receiver.receive()?;

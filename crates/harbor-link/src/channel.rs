@@ -541,11 +541,15 @@ pub fn close(stream: &TcpStream) {
 }
 
 /// Host side, on a freshly paired connection: tell the viewer to go ahead, then handshake.
+///
+/// Also returns the viewer's static public key, which the handshake proved it holds the
+/// private half of. A viewer that keeps the same key between runs can be recognised, and
+/// remembered as approved, by that key.
 pub fn host_handshake(
     mut stream: TcpStream,
     identity: &Identity,
     psk: &[u8; 32],
-) -> Result<(Sender, Receiver)> {
+) -> Result<(Sender, Receiver, [u8; 32])> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -555,10 +559,11 @@ pub fn host_handshake(
     write_packet(&mut stream, &handshake.write_message(b"")?)?;
     // Fails here when the viewer does not know the password.
     handshake.read_message(&read_packet(&mut stream)?)?;
-    let (transport, _) = handshake.into_transport()?;
+    let (transport, viewer_key) = handshake.into_transport()?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
-    split(stream, transport)
+    let (sender, receiver) = split(stream, transport)?;
+    Ok((sender, receiver, *viewer_key.as_bytes()))
 }
 
 /// Host side: tell a viewer we are already in a session, then hang up.
@@ -567,8 +572,13 @@ pub fn refuse_busy(mut stream: TcpStream) {
     close(&stream);
 }
 
-/// Viewer side, on a freshly paired connection.
-pub fn viewer_handshake(mut stream: TcpStream, psk: &[u8; 32]) -> Result<(Sender, Receiver)> {
+/// Viewer side, on a freshly paired connection. `identity` is this computer's own key: the
+/// host learns its public half and may remember it as approved for next time.
+pub fn viewer_handshake(
+    mut stream: TcpStream,
+    identity: &Identity,
+    psk: &[u8; 32],
+) -> Result<(Sender, Receiver)> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -581,7 +591,6 @@ pub fn viewer_handshake(mut stream: TcpStream, psk: &[u8; 32]) -> Result<(Sender
         HOST_BUSY => bail!("the other computer is already in a session"),
         _ => bail!("unexpected reply from the other computer"),
     }
-    let identity = Identity::generate();
     let mut handshake = Handshake::initiator_psk(&identity.agreement_secret(), psk)?;
     write_packet(&mut stream, &handshake.write_message(b"")?)?;
     handshake.read_message(&read_packet(&mut stream)?)?;
@@ -603,9 +612,18 @@ mod tests {
     use super::*;
 
     type Pair = Result<(Sender, Receiver)>;
+    type HostPair = Result<(Sender, Receiver, [u8; 32])>;
     type DelayQueue = Arc<(Mutex<VecDeque<(Instant, Vec<u8>)>>, Condvar)>;
 
-    fn connected(host_psk: [u8; 32], viewer_psk: [u8; 32]) -> (Pair, Pair) {
+    fn connected(host_psk: [u8; 32], viewer_psk: [u8; 32]) -> (HostPair, Pair) {
+        connected_as(&Identity::generate(), host_psk, viewer_psk)
+    }
+
+    fn connected_as(
+        viewer: &Identity,
+        host_psk: [u8; 32],
+        viewer_psk: [u8; 32],
+    ) -> (HostPair, Pair) {
         let identity = Identity::generate();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -615,14 +633,28 @@ mod tests {
         });
         let viewer = TcpStream::connect(address)
             .map_err(Into::into)
-            .and_then(|s| viewer_handshake(s, &viewer_psk));
+            .and_then(|s| viewer_handshake(s, viewer, &viewer_psk));
         (host.join().unwrap(), viewer)
+    }
+
+    /// The host learns which key the viewer used, so the same viewer is recognised next
+    /// time while a different one is not.
+    #[test]
+    fn host_learns_the_viewers_key() {
+        let viewer = Identity::generate();
+        let (first, _) = connected_as(&viewer, [5; 32], [5; 32]);
+        let (again, _) = connected_as(&viewer, [5; 32], [5; 32]);
+        let (other, _) = connected([5; 32], [5; 32]);
+        let key = first.unwrap().2;
+        assert_eq!(key, *viewer.public().agreement.as_bytes());
+        assert_eq!(again.unwrap().2, key);
+        assert_ne!(other.unwrap().2, key);
     }
 
     #[test]
     fn right_password_connects_and_large_messages_survive() {
         let (host, viewer) = connected([5; 32], [5; 32]);
-        let (host_tx, mut host_rx) = host.unwrap();
+        let (host_tx, mut host_rx, _) = host.unwrap();
         let (viewer_tx, mut viewer_rx) = viewer.unwrap();
         let big: Vec<u8> = (0..300_000u32).map(|i| (i * 7) as u8).collect();
         let expected = big.clone();
@@ -654,9 +686,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let host = thread::spawn(move || refuse_busy(listener.accept().unwrap().0));
-        let error = viewer_handshake(TcpStream::connect(address).unwrap(), &[1; 32])
-            .err()
-            .unwrap();
+        let error = viewer_handshake(
+            TcpStream::connect(address).unwrap(),
+            &Identity::generate(),
+            &[1; 32],
+        )
+        .err()
+        .unwrap();
         host.join().unwrap();
         assert!(error.to_string().contains("already in a session"));
     }
@@ -664,7 +700,7 @@ mod tests {
     #[test]
     fn oversized_messages_end_the_session() {
         let (host, viewer) = connected([5; 32], [5; 32]);
-        let (_host_tx, mut host_rx) = host.unwrap();
+        let (_host_tx, mut host_rx, _) = host.unwrap();
         let (viewer_tx, _viewer_rx) = viewer.unwrap();
         host_rx.set_limit(Lane::Bulk, 0);
         viewer_tx.send(Lane::Bulk, vec![1; 10]).unwrap();
@@ -899,9 +935,13 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             host_handshake(stream, &identity, &[9; 32]).unwrap()
         });
-        let (_viewer_tx, mut viewer_rx) =
-            viewer_handshake(TcpStream::connect(slow).unwrap(), &[9; 32]).unwrap();
-        let (host_tx, mut host_rx) = host.join().unwrap();
+        let (_viewer_tx, mut viewer_rx) = viewer_handshake(
+            TcpStream::connect(slow).unwrap(),
+            &Identity::generate(),
+            &[9; 32],
+        )
+        .unwrap();
+        let (host_tx, mut host_rx, _) = host.join().unwrap();
         let drain = thread::spawn(move || while host_rx.receive().is_ok() {});
 
         let epoch = Instant::now();

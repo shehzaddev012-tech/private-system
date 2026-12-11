@@ -1,5 +1,6 @@
-//! The main window: your ID and password, a box to connect to someone else, and a tray icon
-//! so the computer stays reachable after the window is closed.
+//! The main window: your ID and password, the viewers you have approved, the emergency
+//! hotkey, a box to connect to someone else, and a tray icon so the computer stays reachable
+//! after the window is closed.
 
 use std::{
     io::{BufRead, BufReader, Write},
@@ -38,14 +39,20 @@ use windows_sys::Win32::{
 use crate::{
     host,
     state::{Link, Shared, View, WM_REFRESH},
-    store,
+    store::{self, Hotkey},
 };
 
 const ID_COPY_ID: usize = 101;
 const ID_COPY_PW: usize = 102;
-const ID_NEW_PW: usize = 103;
+const ID_SHOW_HOST_PW: usize = 103;
 const ID_SET_PW: usize = 104;
 const ID_SET_PW_EDIT: usize = 105;
+const ID_CURRENT_PW_EDIT: usize = 106;
+const ID_HOTKEY: usize = 107;
+const ID_SAVE_HOTKEY: usize = 108;
+const ID_TRUSTED_LIST: usize = 109;
+const ID_FORGET_VIEWER: usize = 113;
+const ID_RESUME: usize = 114;
 const ID_REMOTE_ID: usize = 110;
 const ID_REMOTE_PW: usize = 111;
 const ID_CONNECT: usize = 112;
@@ -65,15 +72,13 @@ const EYE: &str = "\u{E890}";
 const EYE_OFF: &str = "\u{ED1A}";
 /// The dot Windows shows in password boxes.
 const PASSWORD_DOT: usize = 0x25CF;
-const ID_UNATTENDED: usize = 131;
-const ID_ONE_TIME: usize = 132;
 const BM_GETCHECK: u32 = 0xF0;
 const BM_SETCHECK: u32 = 0xF1;
 const BS_AUTOCHECKBOX: u32 = 3;
 const MENU_OPEN: usize = 201;
 const MENU_EXIT: usize = 202;
 const MENU_LOG: usize = 203;
-const MENU_SIGN_IN: usize = 204;
+const MENU_DISCONNECT: usize = 204;
 const WM_TRAY: u32 = WM_APP + 20;
 const EM_SETLIMITTEXT: u32 = 0xC5;
 
@@ -84,6 +89,25 @@ const ES_PASSWORD: u32 = 0x20;
 const SS_CENTERIMAGE: u32 = 0x200;
 const WS_TABSTOP_BIT: u32 = 0x1_0000;
 const WS_EX_CLIENTEDGE_BIT: u32 = 0x200;
+/// The common-controls hotkey box (`msctls_hotkey32`): type a combination, read it back.
+const HKM_SETHOTKEY: u32 = 0x0401;
+const HKM_GETHOTKEY: u32 = 0x0402;
+/// `HOTKEYF_*` modifier bits in the hotkey box's high byte.
+const HOTKEYF_SHIFT: u32 = 1;
+const HOTKEYF_CONTROL: u32 = 2;
+const HOTKEYF_ALT: u32 = 4;
+/// `MOD_*` bits as `RegisterHotKey` takes them.
+const MOD_ALT_BIT: u32 = 1;
+const MOD_CONTROL_BIT: u32 = 2;
+const MOD_SHIFT_BIT: u32 = 4;
+const LB_ADDSTRING: u32 = 0x180;
+const LB_RESETCONTENT: u32 = 0x184;
+const LB_GETCURSEL: u32 = 0x188;
+const LB_SETCURSEL: u32 = 0x186;
+const LBS_NOTIFY_BIT: u32 = 0x1;
+const LBS_NOINTEGRALHEIGHT_BIT: u32 = 0x100;
+const WINDOW_HEIGHT: i32 = 530;
+const CARD_HEIGHT: i32 = 416;
 
 const ACCENT: u32 = 0x00ED_6F2F; // RGB(47,111,237) as 0x00BBGGRR: the app's accent blue
 const ACCENT_PRESSED: u32 = 0x00C8_5420; // a darker accent for the pressed state
@@ -109,8 +133,10 @@ enum ButtonKind {
 fn button_kind(id: usize) -> Option<ButtonKind> {
     match id {
         ID_CONNECT => Some(ButtonKind::Primary),
-        ID_COPY_ID | ID_COPY_PW | ID_NEW_PW | ID_SET_PW | ID_SAVE_HUB | ID_DISCONNECT_NOW
-        | ID_SWITCH_CONTROL => Some(ButtonKind::Secondary),
+        ID_COPY_ID | ID_COPY_PW | ID_SET_PW | ID_SAVE_HUB | ID_DISCONNECT_NOW
+        | ID_SWITCH_CONTROL | ID_SAVE_HOTKEY | ID_FORGET_VIEWER | ID_RESUME => {
+            Some(ButtonKind::Secondary)
+        }
         _ => None,
     }
 }
@@ -119,6 +145,8 @@ struct Ui {
     shared: Arc<Shared>,
     id_value: isize,
     pw_value: isize,
+    show_host_pw: isize,
+    current_pw: isize,
     set_pw: isize,
     status: isize,
     viewer_status: isize,
@@ -129,8 +157,11 @@ struct Ui {
     remember_peer: isize,
     hub: isize,
     autostart: isize,
-    unattended: isize,
-    one_time: isize,
+    hotkey: isize,
+    hotkey_note: isize,
+    trusted: isize,
+    forget_viewer: isize,
+    resume: isize,
     disconnect_now: isize,
     switch_control: isize,
     labels: Vec<isize>,
@@ -161,11 +192,11 @@ fn get_text(control: isize) -> String {
 pub fn run() -> i32 {
     // SAFETY: plain Win32 calls with NUL-terminated strings that outlive them.
     unsafe {
-        let name = wide("Local\\HelmRemoteDesktopMain");
+        let name = wide("Local\\SkyBridgeRemoteDesktopMain");
         CreateMutexW(ptr::null(), 0, name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
             // Already running: bring that window to the front instead.
-            let class = wide("HelmMain");
+            let class = wide("SkyBridgeMain");
             let other = FindWindowW(class.as_ptr(), ptr::null());
             if !other.is_null() {
                 ShowWindow(other, SW_SHOW);
@@ -182,18 +213,22 @@ pub fn run() -> i32 {
             return 1;
         }
     };
+    let autostart = store::autostart();
+    if autostart {
+        // The program may have been moved or renamed since: keep the startup entry current.
+        let _ = store::set_autostart(true);
+    }
     let shared = Arc::new(Shared::new(
         password,
         store::hub(),
-        store::unattended(),
-        store::autostart(),
-        store::one_time_password(),
+        autostart,
+        store::hotkey(),
     ));
 
     // SAFETY: standard window creation on this thread; every string outlives its call.
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
-        let class = wide("HelmMain");
+        let class = wide("SkyBridgeMain");
         let bg_brush = *WINDOW_BG_BRUSH.get_or_init(|| CreateSolidBrush(WINDOW_BG) as isize);
         let mut definition: WNDCLASSW = std::mem::zeroed();
         definition.lpfnWndProc = Some(window_proc);
@@ -236,7 +271,7 @@ pub fn run() -> i32 {
             left: 0,
             top: 0,
             right: s(dpi, 780),
-            bottom: s(dpi, 418),
+            bottom: s(dpi, WINDOW_HEIGHT),
         };
         AdjustWindowRectExForDpi(&mut outer, style, 0, 0, dpi as u32);
         let width = outer.right - outer.left;
@@ -252,8 +287,15 @@ pub fn run() -> i32 {
         if !std::env::args().any(|a| a == "--tray") {
             ShowWindow(window, SW_SHOW);
         }
-        crate::device_channel::start(shared.clone());
-        host::start(shared);
+        host::start(shared.clone());
+        if !host::apply_hotkey() {
+            shared.update(|v| {
+                v.notice = format!(
+                    "The emergency hotkey {} could not be registered (another program may use it). Choose a different one below.",
+                    v.hotkey.label()
+                );
+            });
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -387,7 +429,7 @@ unsafe fn build(
         SS_CENTERIMAGE,
         0,
         0,
-        (28, 48, 240, 44),
+        (28, 48, 240, 40),
         big,
     );
     m.make(
@@ -396,27 +438,29 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_COPY_ID,
-        (280, 54, 94, 32),
+        (280, 52, 94, 32),
         normal,
     );
-    labels.push(m.make("STATIC", "Password", 0, 0, 0, (28, 100, 150, 16), small));
-    m.make(
-        "BUTTON",
-        "New password",
-        tab | BS_OWNERDRAW,
-        0,
-        ID_NEW_PW,
-        (254, 96, 120, 24),
-        small,
-    );
+    labels.push(m.make("STATIC", "Password", 0, 0, 0, (28, 92, 150, 16), small));
     let pw_value = m.make(
         "STATIC",
         "...",
         SS_CENTERIMAGE,
         0,
         0,
-        (28, 122, 240, 34),
+        (28, 110, 196, 30),
         mono,
+    );
+    // Eye button: show the password, or hide it again.
+    let icons = font(dpi, 11, false, "Segoe MDL2 Assets");
+    let show_host_pw = m.make(
+        "BUTTON",
+        EYE,
+        tab,
+        0,
+        ID_SHOW_HOST_PW,
+        (232, 110, 34, 30),
+        icons,
     );
     m.make(
         "BUTTON",
@@ -424,17 +468,35 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_COPY_PW,
-        (280, 123, 94, 32),
+        (280, 109, 94, 32),
+        normal,
+    );
+    labels.push(m.make(
+        "STATIC",
+        "Change password (it stays until you change it again)",
+        0,
+        0,
+        0,
+        (28, 146, 346, 16),
+        small,
+    ));
+    let current_pw = m.make(
+        "EDIT",
+        "",
+        ES_AUTOHSCROLL | ES_PASSWORD | tab,
+        WS_EX_CLIENTEDGE_BIT,
+        ID_CURRENT_PW_EDIT,
+        (28, 164, 116, 28),
         normal,
     );
     let set_pw = m.make(
         "EDIT",
         "",
-        ES_AUTOHSCROLL | tab,
+        ES_AUTOHSCROLL | ES_PASSWORD | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_SET_PW_EDIT,
-        (28, 160, 240, 28),
-        mono,
+        (150, 164, 118, 28),
+        normal,
     );
     m.make(
         "BUTTON",
@@ -442,10 +504,10 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_SET_PW,
-        (280, 160, 94, 28),
+        (280, 164, 94, 28),
         normal,
     );
-    let status = m.make("STATIC", "", 0, 0, 0, (28, 198, 240, 52), small);
+    let status = m.make("STATIC", "", 0, 0, 0, (28, 200, 240, 66), small);
     let disconnect_now = m.make(
         "BUTTON",
         "Disconnect now",
@@ -464,42 +526,80 @@ unsafe fn build(
         (278, 228, 96, 26),
         normal,
     );
+    let resume = m.make(
+        "BUTTON",
+        "Resume",
+        tab | BS_OWNERDRAW,
+        0,
+        ID_RESUME,
+        (278, 200, 96, 26),
+        normal,
+    );
     let autostart = m.make(
         "BUTTON",
         "Start Sky Bridge when Windows starts",
         BS_AUTOCHECKBOX | tab,
         0,
         ID_AUTOSTART,
-        (28, 258, 346, 22),
-        normal,
-    );
-    let unattended = m.make(
-        "BUTTON",
-        "Allow connections without asking me first",
-        BS_AUTOCHECKBOX | tab,
-        0,
-        ID_UNATTENDED,
-        (28, 282, 346, 22),
-        normal,
-    );
-    let one_time = m.make(
-        "BUTTON",
-        "One-time password (changes after each use)",
-        BS_AUTOCHECKBOX | tab,
-        0,
-        ID_ONE_TIME,
-        (28, 306, 346, 22),
+        (28, 270, 346, 22),
         normal,
     );
     labels.push(m.make(
         "STATIC",
-        "A small \u{201C}Connected\u{201D} control with a Disconnect button always shows while someone is connected.",
+        "Emergency disconnect hotkey",
         0,
         0,
         0,
-        (28, 332, 346, 32),
+        (28, 302, 160, 16),
         small,
     ));
+    let hotkey = m.make(
+        "msctls_hotkey32",
+        "",
+        tab,
+        WS_EX_CLIENTEDGE_BIT,
+        ID_HOTKEY,
+        (190, 298, 84, 24),
+        normal,
+    );
+    m.make(
+        "BUTTON",
+        "Save",
+        tab | BS_OWNERDRAW,
+        0,
+        ID_SAVE_HOTKEY,
+        (280, 297, 94, 26),
+        normal,
+    );
+    let hotkey_note = m.make("STATIC", "", 0, 0, 0, (28, 322, 346, 16), small);
+    labels.push(hotkey_note);
+    labels.push(m.make(
+        "STATIC",
+        "Approved viewers (connect again without asking you)",
+        0,
+        0,
+        0,
+        (28, 344, 346, 16),
+        small,
+    ));
+    let trusted = m.make(
+        "LISTBOX",
+        "",
+        LBS_NOTIFY_BIT | LBS_NOINTEGRALHEIGHT_BIT | WS_VSCROLL | tab,
+        WS_EX_CLIENTEDGE_BIT,
+        ID_TRUSTED_LIST,
+        (28, 362, 240, 70),
+        small,
+    );
+    let forget_viewer = m.make(
+        "BUTTON",
+        "Remove",
+        tab | BS_OWNERDRAW,
+        0,
+        ID_FORGET_VIEWER,
+        (280, 362, 94, 28),
+        normal,
+    );
 
     // Right: control another computer.
     headers.push(m.make(
@@ -557,23 +657,24 @@ unsafe fn build(
     let viewer_status = m.make("STATIC", "", 0, 0, 0, (414, 200, 338, 66), small);
     labels.push(m.make(
         "STATIC",
-        "Ask the other person for the ID and password shown in their Sky Bridge window.",
+        "Ask the other person for the ID and password shown in their Sky Bridge window. \
+         The first time, they click Allow; after that you connect straight away.",
         0,
         0,
         0,
-        (414, 280, 338, 40),
+        (414, 280, 338, 48),
         small,
     ));
 
     // Footer: the server.
-    labels.push(m.make("STATIC", "Server", 0, 0, 0, (12, 384, 52, 18), small));
+    labels.push(m.make("STATIC", "Server", 0, 0, 0, (12, 496, 52, 18), small));
     let hub = m.make(
         "EDIT",
         "",
         ES_AUTOHSCROLL | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_HUB,
-        (66, 378, 402, 28),
+        (66, 490, 402, 28),
         normal,
     );
     m.make(
@@ -582,16 +683,25 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_SAVE_HUB,
-        (476, 377, 90, 30),
+        (476, 489, 90, 30),
         normal,
     );
 
     SendMessageW(remote_id as HWND, CB_LIMITTEXT, 15, 0);
-    SendMessageW(remote_pw as HWND, EM_SETLIMITTEXT, 20, 0);
-    SendMessageW(set_pw as HWND, EM_SETLIMITTEXT, 20, 0);
-    let cue = wide("Or choose your own (12 chars, no 0/1/O/I)");
+    SendMessageW(remote_pw as HWND, EM_SETLIMITTEXT, 32, 0);
+    SendMessageW(set_pw as HWND, EM_SETLIMITTEXT, 32, 0);
+    SendMessageW(current_pw as HWND, EM_SETLIMITTEXT, 32, 0);
+    let cue = wide("Current password");
+    SendMessageW(
+        current_pw as HWND,
+        EM_SETCUEBANNER,
+        0,
+        cue.as_ptr() as isize,
+    );
+    let cue = wide("New (8-24 letters/digits)");
     SendMessageW(set_pw as HWND, EM_SETCUEBANNER, 0, cue.as_ptr() as isize);
     set_text(hub, &shared.snapshot().hub);
+    set_hotkey_box(hotkey, shared.snapshot().hotkey);
     for id in store::recent_peers() {
         let text = wide(&id);
         SendMessageW(remote_id as HWND, CB_ADDSTRING, 0, text.as_ptr() as isize);
@@ -606,6 +716,8 @@ unsafe fn build(
         shared,
         id_value,
         pw_value,
+        show_host_pw,
+        current_pw,
         set_pw,
         status,
         viewer_status,
@@ -616,8 +728,11 @@ unsafe fn build(
         remember_peer,
         hub,
         autostart,
-        unattended,
-        one_time,
+        hotkey,
+        hotkey_note,
+        trusted,
+        forget_viewer,
+        resume,
         disconnect_now,
         switch_control,
         labels,
@@ -625,13 +740,94 @@ unsafe fn build(
     }
 }
 
+/// Whether the host password is currently shown in clear (the eye button toggles it).
+static HOST_PW_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The hotkey box stores Shift/Ctrl/Alt in its own bit order; `RegisterHotKey` uses another.
+fn hotkey_from_box(packed: u32) -> Hotkey {
+    let flags = (packed >> 8) & 0xFF;
+    let mut modifiers = 0;
+    if flags & HOTKEYF_CONTROL != 0 {
+        modifiers |= MOD_CONTROL_BIT;
+    }
+    if flags & HOTKEYF_ALT != 0 {
+        modifiers |= MOD_ALT_BIT;
+    }
+    if flags & HOTKEYF_SHIFT != 0 {
+        modifiers |= MOD_SHIFT_BIT;
+    }
+    Hotkey {
+        modifiers,
+        key: packed & 0xFF,
+    }
+}
+
+fn hotkey_to_box(hotkey: Hotkey) -> u32 {
+    let mut flags = 0;
+    if hotkey.modifiers & MOD_CONTROL_BIT != 0 {
+        flags |= HOTKEYF_CONTROL;
+    }
+    if hotkey.modifiers & MOD_ALT_BIT != 0 {
+        flags |= HOTKEYF_ALT;
+    }
+    if hotkey.modifiers & MOD_SHIFT_BIT != 0 {
+        flags |= HOTKEYF_SHIFT;
+    }
+    (flags << 8) | (hotkey.key & 0xFF)
+}
+
+fn set_hotkey_box(control: isize, hotkey: Hotkey) {
+    // SAFETY: a live child window.
+    unsafe {
+        SendMessageW(
+            control as HWND,
+            HKM_SETHOTKEY,
+            hotkey_to_box(hotkey) as WPARAM,
+            0,
+        )
+    };
+}
+
+fn hotkey_box_value(control: isize) -> Hotkey {
+    // SAFETY: a live child window.
+    let packed = unsafe { SendMessageW(control as HWND, HKM_GETHOTKEY, 0, 0) } as u32;
+    hotkey_from_box(packed)
+}
+
+/// Refill the approved-viewers list, keeping the selection where possible.
+fn fill_trusted(control: isize) {
+    // SAFETY: a live child window.
+    unsafe {
+        let selected = SendMessageW(control as HWND, LB_GETCURSEL, 0, 0);
+        SendMessageW(control as HWND, LB_RESETCONTENT, 0, 0);
+        for viewer in store::trusted_viewers() {
+            let line = wide(&format!(
+                "{}   from {}   since {}",
+                viewer.short_id(),
+                viewer.label,
+                viewer.since
+            ));
+            SendMessageW(control as HWND, LB_ADDSTRING, 0, line.as_ptr() as LPARAM);
+        }
+        if selected >= 0 {
+            SendMessageW(control as HWND, LB_SETCURSEL, selected as WPARAM, 0);
+        }
+    }
+}
+
 fn status_text(view: &View) -> String {
     let mut text = match &view.link {
         Link::Connecting => "Connecting to the server...".to_string(),
-        Link::Online if view.in_session => "A remote session is active on this computer.".to_string(),
-        Link::Online if view.unattended => "Ready. Connections with this ID and password are allowed without asking.".to_string(),
-        Link::Online => "Ready. Others can connect with this ID and password, and you will be asked to allow each one.".to_string(),
-        Link::Offline(reason) => format!("Not connected: {reason}. Retrying..."),
+        Link::Online if view.blocked => format!(
+            "Emergency disconnect ({}): every session was ended. New connections are refused until you click Resume (or for 5 minutes).",
+            view.hotkey.label()
+        ),
+        Link::Online if view.in_session => format!(
+            "A remote session is active on this computer. Press {} to end every session at once.",
+            view.hotkey.label()
+        ),
+        Link::Online => "Online. Others can connect with this ID and password. New viewers need your Allow once; approved viewers connect straight away.".to_string(),
+        Link::Offline(reason) => format!("Offline: {reason}. Retrying..."),
     };
     if !view.notice.is_empty() {
         text.push_str("\r\n");
@@ -657,7 +853,24 @@ fn refresh() {
         ui.id_value,
         &view.id.map_or_else(|| "...".to_string(), proto::format_id),
     );
-    set_text(ui.pw_value, &password::display(&view.password));
+    let shown = HOST_PW_SHOWN.load(std::sync::atomic::Ordering::Relaxed);
+    set_text(
+        ui.pw_value,
+        &if shown {
+            password::display(&view.password)
+        } else {
+            "\u{25CF}".repeat(view.password.len())
+        },
+    );
+    set_text(ui.show_host_pw, if shown { EYE_OFF } else { EYE });
+    set_text(
+        ui.hotkey_note,
+        &format!(
+            "Press the keys in the box, then Save. Current: {}. Ends every session at once; this computer stays online.",
+            view.hotkey.label()
+        ),
+    );
+    fill_trusted(ui.trusted);
     let viewers = host::connected_viewers();
     let mut status = status_text(&view);
     if viewers.len() > 1 {
@@ -676,17 +889,31 @@ fn refresh() {
     set_text(ui.status, &status);
     set_text(ui.viewer_status, &view.viewer);
     set_check(ui.autostart, view.autostart);
-    set_check(ui.unattended, view.unattended);
-    set_check(ui.one_time, view.one_time_password);
     // SAFETY: a live child window.
     unsafe {
         ShowWindow(
             ui.disconnect_now as HWND,
-            if view.in_session { SW_SHOW } else { SW_HIDE },
+            if view.in_session && !view.blocked {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
         );
         ShowWindow(
             ui.switch_control as HWND,
-            if viewers.len() > 1 { SW_SHOW } else { SW_HIDE },
+            if viewers.len() > 1 && !view.blocked {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            },
+        );
+        ShowWindow(
+            ui.resume as HWND,
+            if view.blocked { SW_SHOW } else { SW_HIDE },
+        );
+        EnableWindow(
+            ui.forget_viewer as HWND,
+            i32::from(!store::trusted_viewers().is_empty()),
         );
     }
     // SAFETY: valid child windows of the main window.
@@ -723,15 +950,6 @@ unsafe fn copy_text(window: HWND, text: &str) {
         }
     }
     CloseClipboard();
-}
-
-/// Starts a viewer session using a hub ID and password handed back by the control
-/// plane, after it brokered consent for an account-authorized connection. Called from
-/// the sign-in window.
-pub fn connect_via_account(id: String, secret: String) {
-    let Some(ui) = UI.get() else { return };
-    let hub = ui.shared.snapshot().hub;
-    start_viewer(ui.shared.clone(), hub, id, secret);
 }
 
 fn start_viewer(shared: Arc<Shared>, hub: String, id: String, secret: String) {
@@ -822,22 +1040,28 @@ unsafe fn on_command(window: HWND, id: usize) {
             }
         }
         ID_COPY_PW => copy_text(window, &password::display(&view.password)),
-        ID_NEW_PW => match store::new_password() {
-            Ok(fresh) => ui.shared.update(|v| {
-                v.password = fresh;
-                v.notice = "New password created. The old one no longer works.".into();
-            }),
-            Err(error) => ui
-                .shared
-                .update(|v| v.notice = format!("Could not change the password: {error:#}")),
-        },
+        ID_SHOW_HOST_PW => {
+            HOST_PW_SHOWN.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+            refresh();
+        }
         ID_SET_PW => {
-            let typed = get_text(ui.set_pw);
+            let (current, typed) = (get_text(ui.current_pw), get_text(ui.set_pw));
+            // Changing the password takes the current one: knowing it is the proof that
+            // whoever is at this window is allowed to.
+            if password::normalize(&current).as_deref() != Some(view.password.as_str()) {
+                ui.shared.update(|v| {
+                    v.notice =
+                        "Type the current password first (use the eye button to see it).".into();
+                });
+                set_text(ui.current_pw, "");
+                return;
+            }
             match password::normalize(&typed) {
                 Some(chosen) => match store::set_password(&chosen) {
                     Ok(()) => ui.shared.update(|v| {
                         v.password = chosen;
-                        v.notice = "Password set. It stays this way until you change it.".into();
+                        v.notice =
+                            "Password changed. It stays this way until you change it again.".into();
                     }),
                     Err(error) => ui
                         .shared
@@ -845,45 +1069,62 @@ unsafe fn on_command(window: HWND, id: usize) {
                 },
                 None => ui.shared.update(|v| {
                     v.notice =
-                        "Password must be 12 characters: letters and digits, no 0, 1, O or I."
+                        "The new password must be 8 to 24 letters and digits, without 0, 1, O or I."
                             .into();
                 }),
             }
+            set_text(ui.current_pw, "");
             set_text(ui.set_pw, "");
         }
+        ID_SAVE_HOTKEY => {
+            let chosen = hotkey_box_value(ui.hotkey);
+            match store::set_hotkey(chosen) {
+                Ok(()) => {
+                    let registered = host::apply_hotkey();
+                    ui.shared.update(|v| {
+                        v.hotkey = chosen;
+                        v.notice = if registered {
+                            format!("Emergency disconnect hotkey is now {}.", chosen.label())
+                        } else {
+                            format!(
+                                "{} is used by another program and could not be registered. Choose a different combination.",
+                                chosen.label()
+                            )
+                        };
+                    });
+                }
+                Err(error) => {
+                    set_hotkey_box(ui.hotkey, view.hotkey);
+                    ui.shared.update(|v| v.notice = format!("{error:#}"));
+                }
+            }
+        }
+        ID_FORGET_VIEWER => {
+            let selected = SendMessageW(ui.trusted as HWND, LB_GETCURSEL, 0, 0);
+            let viewers = store::trusted_viewers();
+            match usize::try_from(selected).ok().and_then(|i| viewers.get(i)) {
+                Some(viewer) => match store::forget_viewer(&viewer.key) {
+                    Ok(()) => ui.shared.update(|v| {
+                        v.notice = "Viewer removed. It will be asked about again next time.".into();
+                    }),
+                    Err(error) => ui.shared.update(|v| v.notice = format!("{error:#}")),
+                },
+                None => ui.shared.update(|v| {
+                    v.notice = if viewers.is_empty() {
+                        "No approved viewers yet.".into()
+                    } else {
+                        "Select a viewer in the list first.".into()
+                    };
+                }),
+            }
+        }
+        ID_RESUME => host::resume_connections(),
         ID_AUTOSTART => {
             let want = is_checked(ui.autostart);
             match store::set_autostart(want) {
                 Ok(()) => ui.shared.update(|v| v.autostart = want),
                 Err(error) => ui.shared.update(|v| {
                     v.autostart = !want;
-                    v.notice = format!("{error:#}");
-                }),
-            }
-        }
-        ID_UNATTENDED => {
-            let want = is_checked(ui.unattended);
-            if want {
-                let text = wide(
-                    "Anyone who has your ID and password will be able to see and control this computer without you clicking Yes.\n\n\
-                     A small \u{201C}Connected\u{201D} control with a Disconnect button always shows while someone is connected.\n\nTurn this on?",
-                );
-                let title = wide("Sky Bridge: allow connections without asking");
-                let answer = MessageBoxW(
-                    window,
-                    text.as_ptr(),
-                    title.as_ptr(),
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                );
-                if answer != IDYES {
-                    ui.shared.update(|v| v.unattended = false);
-                    return;
-                }
-            }
-            match store::set_unattended(want) {
-                Ok(()) => ui.shared.update(|v| v.unattended = want),
-                Err(error) => ui.shared.update(|v| {
-                    v.unattended = !want;
                     v.notice = format!("{error:#}");
                 }),
             }
@@ -897,16 +1138,6 @@ unsafe fn on_command(window: HWND, id: usize) {
             };
             if let Some((id, _, _)) = next {
                 host::give_control(*id);
-            }
-        }
-        ID_ONE_TIME => {
-            let want = is_checked(ui.one_time);
-            match store::set_one_time_password(want) {
-                Ok(()) => ui.shared.update(|v| v.one_time_password = want),
-                Err(error) => ui.shared.update(|v| {
-                    v.one_time_password = !want;
-                    v.notice = format!("{error:#}");
-                }),
             }
         }
         ID_SAVE_HUB => {
@@ -931,7 +1162,9 @@ unsafe fn on_command(window: HWND, id: usize) {
                 return fail("Enter the 9-digit ID of the other computer.");
             };
             let Some(secret) = password::normalize(&typed_pw) else {
-                return fail("Enter the 12-character password shown on the other computer.");
+                return fail(
+                    "Enter the password set on the other computer (8 to 24 letters and digits).",
+                );
             };
             if view.hub.is_empty() {
                 return fail("Set the server address first (bottom of this window).");
@@ -987,13 +1220,13 @@ unsafe fn remove_tray(window: HWND) {
 unsafe fn tray_menu(window: HWND) {
     let menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, MENU_OPEN, wide("Open Sky Bridge").as_ptr());
-    AppendMenuW(menu, MF_STRING, MENU_LOG, wide("View session log").as_ptr());
     AppendMenuW(
         menu,
         MF_STRING,
-        MENU_SIGN_IN,
-        wide("Sign in to account...").as_ptr(),
+        MENU_DISCONNECT,
+        wide("Disconnect everyone now").as_ptr(),
     );
+    AppendMenuW(menu, MF_STRING, MENU_LOG, wide("View session log").as_ptr());
     AppendMenuW(
         menu,
         MF_STRING,
@@ -1030,7 +1263,7 @@ unsafe fn tray_menu(window: HWND) {
                 1,
             );
         }
-        MENU_SIGN_IN => crate::signin::open(),
+        MENU_DISCONNECT => host::emergency_disconnect(),
         MENU_EXIT => {
             DestroyWindow(window);
         }
@@ -1056,10 +1289,19 @@ unsafe fn colour(device: HDC, control: HWND) -> LRESULT {
         None => DARK,
         Some(ui) if control == ui.id_value => ACCENT,
         Some(ui) if control == ui.pw_value => DARK,
-        Some(ui) if control == ui.status => match ui.shared.snapshot().link {
-            Link::Online => GREEN,
-            Link::Offline(_) => RED,
-            Link::Connecting => GREY,
+        Some(ui) if control == ui.status => match ui.shared.snapshot() {
+            View { blocked: true, .. } => RED,
+            View {
+                link: Link::Online, ..
+            } => GREEN,
+            View {
+                link: Link::Offline(_),
+                ..
+            } => RED,
+            View {
+                link: Link::Connecting,
+                ..
+            } => GREY,
         },
         Some(ui) if control == ui.viewer_status => {
             if ui.shared.snapshot().viewer_failed {
@@ -1156,7 +1398,7 @@ unsafe fn paint_cards(window: HWND, hdc: HDC) {
     let pen = CreatePen(PS_SOLID, 1, CARD_BORDER);
     let old_brush = SelectObject(hdc, brush as _);
     let old_pen = SelectObject(hdc, pen as _);
-    for &(x, y, w, h) in &[(12, 30, 378, 304), (398, 30, 370, 304)] {
+    for &(x, y, w, h) in &[(12, 30, 378, CARD_HEIGHT), (398, 30, 370, CARD_HEIGHT)] {
         RoundRect(hdc, at(x), at(y), at(x + w), at(y + h), at(10), at(10));
     }
     SelectObject(hdc, old_brush);

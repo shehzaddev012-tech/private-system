@@ -1,19 +1,13 @@
-//! Helm remote desktop: share this computer, or control another one, through a hub.
+//! Sky Bridge remote desktop: share this computer, or control another one, through a hub.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
-mod account;
-#[cfg(windows)]
 mod clipboard;
-#[cfg(windows)]
-mod device_channel;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
 mod screen;
-#[cfg(windows)]
-mod signin;
 #[cfg(windows)]
 mod state;
 #[cfg(windows)]

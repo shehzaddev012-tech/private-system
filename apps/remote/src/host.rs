@@ -1,8 +1,10 @@
 //! Sharing this computer: hub registration, consent, visible indicator, capture and input.
 //!
-//! The person at this computer always wins: every session needs their approval, a window
-//! stays on screen while it runs, they can end it at any moment, and remote input is
-//! ignored while they are using their own mouse or keyboard.
+//! The person at this computer always wins: a viewer needs their approval the first time
+//! (after that the viewer's key is remembered and lets it back in with the password), the
+//! main window shows every session while it runs, they can end them all at any moment with
+//! the emergency hotkey, and remote input is ignored while they are using their own mouse
+//! or keyboard.
 
 use std::{
     collections::HashSet,
@@ -12,8 +14,8 @@ use std::{
     path::{Path, PathBuf},
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
-        mpsc, Arc, Mutex,
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -34,11 +36,11 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
     UI::{
         Input::KeyboardAndMouse::{
-            RegisterHotKey, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOD_ALT, MOD_CONTROL,
+            RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
+            INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
             MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
             MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-            MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_F12,
+            MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
         },
         WindowsAndMessaging::*,
     },
@@ -63,8 +65,16 @@ const IDLE_TICK: Duration = Duration::from_millis(33);
 const BUSY_FOR_MS: u64 = 1500;
 /// When the viewer last moved, clicked or typed (GetTickCount64 ms).
 static LAST_REMOTE_INPUT: AtomicU64 = AtomicU64::new(0);
-/// Wrong passwords in a row before a new password is generated.
+/// Wrong passwords in a row before this computer stops answering for a while.
 const MAX_FAILURES: u32 = 5;
+/// How long new connections are refused after too many wrong passwords.
+const LOCKOUT_MS: u64 = 60 * 1000;
+/// How long new connections are refused after the emergency hotkey, unless the person at
+/// this computer resumes them sooner. Long enough that nobody gets straight back in, short
+/// enough that an accidental press does not lock the owner out of their own computer.
+const EMERGENCY_BLOCK_MS: u64 = 5 * 60 * 1000;
+/// Posted to the monitor window to apply a changed hotkey on its own thread.
+const WM_APPLY_HOTKEY: u32 = WM_APP + 30;
 /// How long a connected viewer may go without doing anything real (mouse, keyboard,
 /// clipboard, a file...) before this computer disconnects it on its own. The keepalive
 /// ping the viewer sends while otherwise idle does not count.
@@ -87,6 +97,21 @@ struct SessionEntry {
 
 static SESSIONS: Mutex<Vec<SessionEntry>> = Mutex::new(Vec::new());
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+/// Tick (ms) until which new connections are refused after too many wrong passwords.
+static LOCKED_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// Tick (ms) until which new connections are refused after the emergency hotkey.
+static BLOCKED_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The hidden monitor window, so the hotkey can be re-registered on its thread.
+static MONITOR_WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// Whether the current hotkey could be registered (another program may hold it).
+static HOTKEY_OK: AtomicBool = AtomicBool::new(false);
+/// The window's state, so the hotkey and the timers can report what they did.
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
+fn now_ms() -> u64 {
+    // SAFETY: no preconditions.
+    unsafe { GetTickCount64() }
+}
 
 /// Which connected viewer may send mouse and keyboard input, chosen by the person at
 /// this computer; `None` means nobody. Checked on every input message, so control can
@@ -95,11 +120,78 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static CONTROLLER: Mutex<Option<u64>> = Mutex::new(None);
 
 /// Ends every current session from outside this module: the main window's own
-/// Disconnect button, or Ctrl+Alt+F12.
+/// Disconnect button.
 pub fn request_disconnect() {
     for entry in SESSIONS.lock().unwrap().iter() {
         entry.over.store(true, Ordering::SeqCst);
     }
+}
+
+/// The emergency hotkey: end every session at once and refuse new connections, remembered
+/// viewers included, until [`resume_connections`] or the block runs out. This computer
+/// stays online, so a fresh connection attempt works again afterwards.
+pub fn emergency_disconnect() {
+    request_disconnect();
+    let until = now_ms() + EMERGENCY_BLOCK_MS;
+    BLOCKED_UNTIL.store(until, Ordering::SeqCst);
+    let _ = store::log_emergency();
+    if let Some(shared) = SHARED.get() {
+        shared.update(|v| {
+            v.blocked = true;
+            v.notice.clear();
+        });
+    }
+    // Lift the block on its own when the time is up, unless it was already lifted or set
+    // again since.
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(EMERGENCY_BLOCK_MS));
+        if BLOCKED_UNTIL.load(Ordering::SeqCst) == until {
+            resume_connections();
+        }
+    });
+}
+
+/// Accept connections again after an emergency disconnect.
+pub fn resume_connections() {
+    BLOCKED_UNTIL.store(0, Ordering::SeqCst);
+    if let Some(shared) = SHARED.get() {
+        shared.update(|v| v.blocked = false);
+    }
+}
+
+/// Whether new connections are being refused after the emergency hotkey.
+pub fn is_blocked() -> bool {
+    now_ms() < BLOCKED_UNTIL.load(Ordering::SeqCst)
+}
+
+/// Whether new connections are being refused after too many wrong passwords.
+fn is_locked_out() -> bool {
+    now_ms() < LOCKED_UNTIL.load(Ordering::SeqCst)
+}
+
+/// Re-register the emergency hotkey from the saved setting. Returns whether Windows
+/// accepted it; another program may already hold the same combination.
+pub fn apply_hotkey() -> bool {
+    let window = MONITOR_WINDOW.load(Ordering::SeqCst);
+    if window == 0 {
+        return false;
+    }
+    // SAFETY: sending to a live window handle; the monitor thread handles the message
+    // synchronously, so HOTKEY_OK is current when this returns.
+    unsafe { SendMessageW(window as HWND, WM_APPLY_HOTKEY, 0, 0) };
+    HOTKEY_OK.load(Ordering::SeqCst)
+}
+
+/// Registers the saved hotkey on the monitor window, replacing whatever was registered.
+///
+/// # Safety
+/// Must run on the thread that owns `window`.
+unsafe fn register_hotkey(window: HWND) {
+    let hotkey = store::hotkey();
+    UnregisterHotKey(window, HOTKEY_ID);
+    // MOD_NOREPEAT (0x4000): holding the keys down fires once, not over and over.
+    let ok = RegisterHotKey(window, HOTKEY_ID, hotkey.modifiers | 0x4000, hotkey.key) != 0;
+    HOTKEY_OK.store(ok, Ordering::SeqCst);
 }
 
 /// Connected viewers, for the main window to list: each one's address and whether it
@@ -115,27 +207,13 @@ pub fn connected_viewers() -> Vec<(u64, String, bool)> {
 }
 
 /// Give one connected viewer the mouse and keyboard; every other one becomes view-only.
-/// Only the person at this computer can do this, from the main window. Refused if the
-/// signed-in account's device policy does not allow control at all.
+/// Only the person at this computer can do this, from the main window.
 pub fn give_control(id: u64) {
-    if !crate::device_channel::current_policy()
-        .features_allowed
-        .contains(harbor_proto::Features::CONTROL)
-    {
-        return;
-    }
     *CONTROLLER.lock().unwrap() = Some(id);
 }
 
-/// Send clipboard text just copied at this computer to every connected viewer, unless
-/// the device policy forbids it.
+/// Send clipboard text just copied at this computer to every connected viewer.
 fn broadcast_clipboard(text: String) {
-    if !crate::device_channel::current_policy()
-        .features_allowed
-        .contains(harbor_proto::Features::CLIPBOARD_OUT)
-    {
-        return;
-    }
     let message = HostMessage::Clipboard(text);
     for entry in SESSIONS.lock().unwrap().iter() {
         if let Some(sender) = &entry.sender {
@@ -152,7 +230,8 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// Start the background thread that keeps this computer reachable.
 pub fn start(shared: Arc<Shared>) {
-    // Runs for as long as the program does: local-input tracking and the Ctrl+Alt+F12
+    let _ = SHARED.set(shared.clone());
+    // Runs for as long as the program does: local-input tracking and the emergency
     // hotkey are not tied to any one session, since several can be active at once.
     let (ready_tx, ready_rx) = mpsc::channel();
     thread::spawn(move || session_monitor(ready_tx));
@@ -218,6 +297,11 @@ fn spawn_handler(
 ) {
     let (shared, hub, identity) = (shared.clone(), hub.to_string(), identity.clone());
     thread::spawn(move || {
+        // Not answering at all is the point: after the emergency hotkey, or too many wrong
+        // passwords, nobody gets through until this computer accepts connections again.
+        if is_blocked() || is_locked_out() {
+            return;
+        }
         let Ok(stream) = client::accept(&hub, &incoming.ticket) else {
             return;
         };
@@ -245,18 +329,20 @@ fn handle(
     let password = shared.snapshot().password;
     let psk = password::psk(id, &password)?;
     let watcher = stream.try_clone()?;
-    let (sender, receiver) = match channel::host_handshake(stream, identity, &psk) {
+    let (sender, receiver, viewer_key) = match channel::host_handshake(stream, identity, &psk) {
         Ok(channel) => channel,
         Err(_) => {
             let failures = FAILURES.fetch_add(1, Ordering::SeqCst) + 1;
             if failures >= u64::from(MAX_FAILURES) {
+                // The password itself never changes on its own; guessing is simply made
+                // too slow to be worth it.
                 FAILURES.store(0, Ordering::SeqCst);
-                let fresh = store::new_password()?;
+                LOCKED_UNTIL.store(now_ms() + LOCKOUT_MS, Ordering::SeqCst);
                 shared.update(|v| {
-                    v.password = fresh;
                     v.notice = format!(
-                        "{MAX_FAILURES} wrong passwords in a row from {}: your password was changed.",
-                        incoming.viewer_ip_text()
+                        "{MAX_FAILURES} wrong passwords in a row from {}: connections are refused for {} seconds.",
+                        incoming.viewer_ip_text(),
+                        LOCKOUT_MS / 1000
                     );
                 });
             }
@@ -267,32 +353,33 @@ fn handle(
     };
     FAILURES.store(0, Ordering::SeqCst);
     let peer = incoming.viewer_ip_text();
-    // Asking first is the default; the owner can switch it off for unattended access.
-    let ask = !shared.snapshot().unattended;
-    if ask && !ask_consent(&peer) {
-        let _ = post(&sender, HostMessage::Answer(false));
-        flush(&sender);
-        channel::close(&watcher);
-        let _ = store::log_declined(&peer);
-        return Err(anyhow!("you declined a connection from {peer}"));
+    // The password alone is not enough: a viewer this computer has never approved is asked
+    // about, and approving it once remembers its key so it is not asked about again.
+    if !store::is_trusted(&viewer_key) {
+        if !ask_consent(&peer) {
+            let _ = post(&sender, HostMessage::Answer(false));
+            flush(&sender);
+            channel::close(&watcher);
+            let _ = store::log_declined(&peer);
+            return Err(anyhow!("you declined a connection from {peer}"));
+        }
+        if let Err(error) = store::trust_viewer(viewer_key, &peer) {
+            shared.update(|v| v.notice = format!("Could not remember this viewer: {error:#}"));
+        }
     }
     shared.update(|v| v.notice.clear());
     let started = Instant::now();
     let outcome = session(sender, receiver, watcher, &peer);
     let _ = store::log_session(&peer, started.elapsed().as_secs() / 60);
-    // A session happened (consent was given), so a one-time password has been used.
-    if shared.snapshot().one_time_password {
-        if let Ok(fresh) = store::new_password() {
-            shared.update(|v| v.password = fresh);
-        }
-    }
     outcome
 }
 
 fn ask_consent(peer: &str) -> bool {
     let text = wide(&format!(
-        "Someone connecting from {peer} wants to see your screen and control your mouse and keyboard.\n\n\
-         Only allow this if you are expecting it.\n\nAllow?"
+        "Someone connecting from {peer} knows your password and wants to see your screen and control your mouse and keyboard.\n\n\
+         Only allow this if you are expecting it.\n\n\
+         If you allow it, this viewer is remembered and can connect again with the password without asking you. \
+         You can remove it any time under \u{201C}Approved viewers\u{201D} in the Sky Bridge window.\n\nAllow?"
     ));
     let title = wide("Sky Bridge: remote access request");
     // SAFETY: both strings are NUL-terminated and outlive the call.
@@ -921,12 +1008,7 @@ fn input_loop(
             // Treated like input: only the viewer in control may change what is on the
             // clipboard here, or save a file here at all.
             ViewerMessage::Clipboard(text) => {
-                let policy = crate::device_channel::current_policy();
-                if *CONTROLLER.lock().unwrap() == Some(id)
-                    && policy
-                        .features_allowed
-                        .contains(harbor_proto::Features::CLIPBOARD_IN)
-                {
+                if *CONTROLLER.lock().unwrap() == Some(id) {
                     crate::clipboard::write_text(&text);
                 }
                 continue;
@@ -937,13 +1019,8 @@ fn input_loop(
                 continue;
             }
             ViewerMessage::FileOffer { name, size } => {
-                let policy = crate::device_channel::current_policy();
-                let max_file = MAX_INCOMING_FILE.min(u64::from(policy.max_file_mb) * 1024 * 1024);
                 let allowed = *CONTROLLER.lock().unwrap() == Some(id)
-                    && size <= max_file
-                    && policy
-                        .features_allowed
-                        .contains(harbor_proto::Features::FILE_PUSH)
+                    && size <= MAX_INCOMING_FILE
                     && ask_file_consent(&name, size);
                 incoming_file = allowed
                     .then(|| create_incoming_file(&name))
@@ -1143,7 +1220,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 /// control there is how it is ended by hand. Not tied to any one session: several
 /// viewers can be connected at once, and this keeps running for all of them.
 fn session_monitor(ready: mpsc::Sender<bool>) {
-    let class = wide("HelmSessionMonitor");
+    let class = wide("SkyBridgeSessionMonitor");
     // SAFETY: the class name outlives the window, which in turn outlives the program.
     unsafe {
         let instance = GetModuleHandleW(ptr::null());
@@ -1171,7 +1248,8 @@ fn session_monitor(ready: mpsc::Sender<bool>) {
             let _ = ready.send(false);
             return;
         }
-        RegisterHotKey(window, HOTKEY_ID, MOD_CONTROL | MOD_ALT, u32::from(VK_F12));
+        MONITOR_WINDOW.store(window as isize, Ordering::SeqCst);
+        register_hotkey(window);
         crate::clipboard::watch(window);
         let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0);
         let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0);
@@ -1195,7 +1273,11 @@ unsafe extern "system" fn monitor_proc(
 ) -> LRESULT {
     match message {
         WM_HOTKEY => {
-            request_disconnect();
+            emergency_disconnect();
+            0
+        }
+        WM_APPLY_HOTKEY => {
+            register_hotkey(window);
             0
         }
         WM_CLIPBOARDUPDATE => {
@@ -1211,6 +1293,16 @@ unsafe extern "system" fn monitor_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `SESSIONS` and `CONTROLLER` are process-wide, so the tests that fill them must not
+    /// run at the same time.
+    static SHARED_STATE: Mutex<()> = Mutex::new(());
+
+    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+        SHARED_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     /// Installs cleanly, and keeps running for the program's whole life (it is no longer
     /// tied to any one session, since several can be active at once).
@@ -1234,6 +1326,7 @@ mod tests {
     /// The Disconnect button and the hotkey both end every connected viewer, not just one.
     #[test]
     fn request_disconnect_flips_every_registered_session() {
+        let _guard = exclusive();
         let (a, b) = (
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
@@ -1248,24 +1341,42 @@ mod tests {
         SESSIONS.lock().unwrap().clear();
     }
 
+    /// The emergency hotkey ends every session, then refuses new connections until the
+    /// person at this computer resumes them; a fresh attempt is possible after that.
     #[test]
-    fn hotkey_ends_every_session() {
+    fn hotkey_ends_every_session_and_blocks_new_ones_until_resumed() {
+        let _guard = exclusive();
         let flag = Arc::new(AtomicBool::new(false));
         SESSIONS.lock().unwrap().push(entry(1, &flag));
-        // SAFETY: for WM_HOTKEY, monitor_proc only calls request_disconnect(); it does not
-        // touch `window` or `lparam`.
+        // SAFETY: for WM_HOTKEY, monitor_proc only calls emergency_disconnect(); it does
+        // not touch `window` or `lparam`.
         unsafe { monitor_proc(ptr::null_mut(), WM_HOTKEY, HOTKEY_ID as usize, 0) };
         assert!(
             flag.load(Ordering::SeqCst),
-            "Ctrl+Alt+F12 must end every session"
+            "the hotkey must end every session"
         );
+        assert!(is_blocked(), "new connections must be refused afterwards");
+        resume_connections();
+        assert!(!is_blocked());
         SESSIONS.lock().unwrap().clear();
+    }
+
+    /// Too many wrong passwords never change the password; they only make this computer
+    /// stop answering for a while.
+    #[test]
+    fn lockout_is_temporary() {
+        assert!(!is_locked_out());
+        LOCKED_UNTIL.store(now_ms() + 50, Ordering::SeqCst);
+        assert!(is_locked_out());
+        thread::sleep(Duration::from_millis(80));
+        assert!(!is_locked_out());
     }
 
     /// The person at this computer can hand control to a different connected viewer, and
     /// only the viewer named in `CONTROLLER` is ever reported as controlling.
     #[test]
     fn give_control_switches_the_controller() {
+        let _guard = exclusive();
         let over = Arc::new(AtomicBool::new(false));
         SESSIONS
             .lock()
@@ -1289,6 +1400,7 @@ mod tests {
     /// tests); in production every real session always has one.
     #[test]
     fn broadcast_clipboard_skips_senderless_sessions() {
+        let _guard = exclusive();
         let over = Arc::new(AtomicBool::new(false));
         SESSIONS.lock().unwrap().push(entry(20, &over));
         broadcast_clipboard("copied".into());

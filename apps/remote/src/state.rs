@@ -10,6 +10,8 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
 };
 
+use crate::store::Hotkey;
+
 /// Posted to the main window whenever something visible changed.
 pub const WM_REFRESH: u32 = WM_APP + 10;
 
@@ -27,17 +29,16 @@ pub struct View {
     pub id: Option<u32>,
     pub password: String,
     pub hub: String,
-    /// Shown under the status line, for example after the password was rotated.
+    /// Shown under the status line, for example after the password was changed.
     pub notice: String,
     pub in_session: bool,
-    /// Accept connections without asking the person at this computer.
-    pub unattended: bool,
     /// Start in the tray when Windows starts.
     pub autostart: bool,
-    /// Replace the password automatically after each session ends. Off by default:
-    /// the same password keeps working until it is changed by hand or by too many
-    /// wrong guesses.
-    pub one_time_password: bool,
+    /// The emergency disconnect key combination.
+    pub hotkey: Hotkey,
+    /// Set after the emergency hotkey: every session was ended and new connections are
+    /// refused until the person at this computer resumes them (or the block runs out).
+    pub blocked: bool,
     /// Progress or failure of the viewer started from this window.
     pub viewer: String,
     pub viewer_failed: bool,
@@ -54,13 +55,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(
-        password: String,
-        hub: String,
-        unattended: bool,
-        autostart: bool,
-        one_time_password: bool,
-    ) -> Self {
+    pub fn new(password: String, hub: String, autostart: bool, hotkey: Hotkey) -> Self {
         Self {
             inner: Mutex::new(View {
                 link: Link::Connecting,
@@ -69,9 +64,9 @@ impl Shared {
                 hub,
                 notice: String::new(),
                 in_session: false,
-                unattended,
                 autostart,
-                one_time_password,
+                hotkey,
+                blocked: false,
                 viewer: String::new(),
                 viewer_failed: false,
                 viewer_running: false,

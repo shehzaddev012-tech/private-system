@@ -161,7 +161,7 @@ pub fn view(hub: &str, id: u32) -> Result<TcpStream> {
     match read_byte(&mut stream, REPLY_TIMEOUT)? {
         STATUS_OK => {}
         STATUS_OFFLINE => {
-            bail!("that ID is not online (check the ID, and that Vatt is open there)")
+            bail!("that ID is not online (check the ID, and that Sky Bridge is open there)")
         }
         STATUS_BUSY => bail!("too many attempts, wait a minute and try again"),
         _ => bail!("the server refused the request"),

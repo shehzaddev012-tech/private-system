@@ -1,4 +1,5 @@
-//! Access passwords: generated, never chosen, and stretched into the Noise pre-shared key.
+//! Access passwords: generated on first run or chosen by the owner, and stretched into the
+//! Noise pre-shared key.
 
 use anyhow::{anyhow, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -7,8 +8,11 @@ use zeroize::Zeroizing;
 
 /// No 0/O/1/I so a password read aloud or retyped is not misread.
 const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-/// Characters in a password: 12 x 5 bits = 60 bits.
+/// Characters in a generated password: 12 x 5 bits = 60 bits.
 pub const LENGTH: usize = 12;
+/// A chosen password may be this short or this long.
+pub const MIN_LENGTH: usize = 8;
+pub const MAX_LENGTH: usize = 24;
 
 /// A fresh random password, as 12 uppercase characters.
 pub fn generate() -> String {
@@ -29,14 +33,17 @@ pub fn display(password: &str) -> String {
         .join("-")
 }
 
-/// Uppercase with everything but letters and digits (dashes, spaces) removed. `None` if it cannot be a password.
+/// Uppercase with everything but letters and digits (dashes, spaces) removed. `None` if it
+/// cannot be a password: too short, too long, or using 0, 1, O or I.
 pub fn normalize(typed: &str) -> Option<String> {
     let clean: String = typed
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_uppercase())
         .collect();
-    (clean.len() == LENGTH && clean.bytes().all(|b| ALPHABET.contains(&b))).then_some(clean)
+    ((MIN_LENGTH..=MAX_LENGTH).contains(&clean.len())
+        && clean.bytes().all(|b| ALPHABET.contains(&b)))
+    .then_some(clean)
 }
 
 /// Memory-hard stretch of `password`, bound to the host `id`. Takes about 100 ms, which
@@ -70,9 +77,28 @@ mod tests {
 
     #[test]
     fn bad_passwords_are_rejected() {
-        for typed in ["", "ABC", "ABCDEFGHJKL0", "ABCDEFGHJKLMN", "ABCD EFGH JKL!"] {
+        for typed in [
+            "",
+            "ABC",
+            "ABCDEFG",
+            "ABCDEFGHJKL0",
+            "ABCDEFGHJKLMNPQRSTUVWXYZ2",
+            "ABCD EFG!",
+        ] {
             assert_eq!(normalize(typed), None, "{typed}");
         }
+    }
+
+    /// A chosen password keeps working typed in any case, with spaces or dashes, from 8
+    /// to 24 characters.
+    #[test]
+    fn chosen_passwords_normalize() {
+        assert_eq!(normalize("my secret 99").as_deref(), Some("MYSECRET99"));
+        assert_eq!(normalize("abcdefgh").as_deref(), Some("ABCDEFGH"));
+        assert_eq!(
+            normalize("abcdefghjklmnpqrstuvwxyz").as_deref(),
+            Some("ABCDEFGHJKLMNPQRSTUVWXYZ")
+        );
     }
 
     #[test]

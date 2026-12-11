@@ -1,4 +1,4 @@
-# Builds vatt.exe with the server address built in:  .\scripts\build-client.ps1 -Hub 203.0.113.10
+# Builds skybridge.exe with the server address built in:  .\scripts\build-client.ps1 -Hub 203.0.113.10
 param([Parameter(Mandatory = $true)][string]$Hub)
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path -Parent $PSScriptRoot)
@@ -9,5 +9,5 @@ $env:HELM_HUB = $Hub
 cargo build --release --locked -p harbor-remote
 if ($LASTEXITCODE -ne 0) { exit 1 }
 New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item "$env:CARGO_TARGET_DIR\release\vatt.exe" dist\vatt.exe -Force
-"Built dist\vatt.exe (server $Hub)"
+Copy-Item "$env:CARGO_TARGET_DIR\release\skybridge.exe" dist\skybridge.exe -Force
+"Built dist\skybridge.exe (server $Hub)"

@@ -1,6 +1,6 @@
 //! Connecting to a shared computer: show its screen, forward mouse and keyboard.
 //!
-//! Runs as a separate process started by the main window (`harbor.exe view <server> <id>`,
+//! Runs as a separate process started by the main window (`skybridge.exe view <server> <id>`,
 //! password on stdin) so the window can come and go without touching the host side. Progress
 //! and failures are reported to the parent as lines on stdout.
 
@@ -41,6 +41,7 @@ use windows_sys::Win32::{
 use crate::{
     clipboard,
     screen::{self, Image},
+    store,
 };
 
 const WM_FRAME: u32 = WM_APP + 1;
@@ -164,21 +165,25 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
     let stream = client::view(hub, id)?;
     let closer = stream.try_clone()?;
     report("status", "Securing the connection...");
-    let (sender, mut receiver) = channel::viewer_handshake(stream, &psk).map_err(|error| {
-        // The host hangs up without a reason when the password is wrong.
-        if error.to_string().contains("already in a session") {
-            error
-        } else {
-            error.context("could not connect (wrong password?)")
-        }
-    })?;
+    // This computer's own key: once the other person has approved it, they are not asked
+    // about it again.
+    let identity = store::identity().context("cannot read this computer's key")?;
+    let (sender, mut receiver) =
+        channel::viewer_handshake(stream, &identity, &psk).map_err(|error| {
+            // The host hangs up without a reason when the password is wrong.
+            if error.to_string().contains("already in a session") {
+                error
+            } else {
+                error.context("could not connect (wrong password?)")
+            }
+        })?;
     report("status", "Waiting for the other person to click Allow...");
     let (_, answer) = receiver.receive().context(
-        "could not connect: the password is wrong, or the other person closed the connection",
+        "could not connect: the password is wrong, the other person closed the connection, or that computer is not accepting connections right now",
     )?;
     ensure!(
         HostMessage::decode(&answer).map_err(|_| anyhow!(
-            "the other computer runs an older version of Sky Bridge: install the latest from              vatt.trademint.online on both computers"
+            "the other computer runs an older version of Sky Bridge: install the latest on both computers"
         ))? == HostMessage::Answer(true),
         "the other person declined the connection"
     );
@@ -364,7 +369,7 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
 }
 
 fn create_window(title_text: &str) -> Result<HWND> {
-    let class = wide("HelmViewer");
+    let class = wide("SkyBridgeViewer");
     let title = wide(title_text);
     // SAFETY: the class name and title are NUL-terminated and outlive the calls.
     unsafe {
