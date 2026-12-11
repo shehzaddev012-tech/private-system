@@ -1,7 +1,7 @@
 //! State shared between the window and the background host thread.
 
 use std::sync::{
-    atomic::{AtomicIsize, AtomicU32, Ordering},
+    atomic::{AtomicIsize, Ordering},
     Mutex,
 };
 
@@ -29,16 +29,13 @@ pub struct View {
     pub id: Option<u32>,
     pub password: String,
     pub hub: String,
-    /// Shown under the status line, for example after the password was changed.
+    /// Shown under the status line, for example after the password was changed. Never names
+    /// a connected viewer or an active session: remote access is deliberately not shown.
     pub notice: String,
-    pub in_session: bool,
     /// Start in the tray when Windows starts.
     pub autostart: bool,
     /// The emergency disconnect key combination.
     pub hotkey: Hotkey,
-    /// Set after the emergency hotkey: every session was ended and new connections are
-    /// refused until the person at this computer resumes them (or the block runs out).
-    pub blocked: bool,
     /// Progress or failure of the viewer started from this window.
     pub viewer: String,
     pub viewer_failed: bool,
@@ -48,10 +45,6 @@ pub struct View {
 pub struct Shared {
     inner: Mutex<View>,
     window: AtomicIsize,
-    /// How many viewers are currently connected. Several may be connected at once
-    /// (everyone sees the screen); see [`crate::host`] for who may control the mouse
-    /// and keyboard while that is true.
-    sessions: AtomicU32,
 }
 
 impl Shared {
@@ -63,16 +56,13 @@ impl Shared {
                 password,
                 hub,
                 notice: String::new(),
-                in_session: false,
                 autostart,
                 hotkey,
-                blocked: false,
                 viewer: String::new(),
                 viewer_failed: false,
                 viewer_running: false,
             }),
             window: AtomicIsize::new(0),
-            sessions: AtomicU32::new(0),
         }
     }
 
@@ -91,19 +81,6 @@ impl Shared {
         if window != 0 {
             // SAFETY: posting to a window handle is thread-safe; a stale handle fails harmlessly.
             unsafe { PostMessageW(window as HWND, WM_REFRESH, 0, 0) };
-        }
-    }
-
-    /// A viewer joined. Several may be connected at the same time.
-    pub fn begin_session(&self) {
-        self.sessions.fetch_add(1, Ordering::SeqCst);
-        self.update(|v| v.in_session = true);
-    }
-
-    pub fn end_session(&self) {
-        let left = self.sessions.fetch_sub(1, Ordering::SeqCst) - 1;
-        if left == 0 {
-            self.update(|v| v.in_session = false);
         }
     }
 }

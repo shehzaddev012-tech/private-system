@@ -15,7 +15,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, Ordering},
-        mpsc, Arc, Mutex, OnceLock,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -69,10 +69,6 @@ static LAST_REMOTE_INPUT: AtomicU64 = AtomicU64::new(0);
 const MAX_FAILURES: u32 = 5;
 /// How long new connections are refused after too many wrong passwords.
 const LOCKOUT_MS: u64 = 60 * 1000;
-/// How long new connections are refused after the emergency hotkey, unless the person at
-/// this computer resumes them sooner. Long enough that nobody gets straight back in, short
-/// enough that an accidental press does not lock the owner out of their own computer.
-const EMERGENCY_BLOCK_MS: u64 = 5 * 60 * 1000;
 /// Posted to the monitor window to apply a changed hotkey on its own thread.
 const WM_APPLY_HOTKEY: u32 = WM_APP + 30;
 /// How long a connected viewer may go without doing anything real (mouse, keyboard,
@@ -89,7 +85,6 @@ static MONITOR_READY: AtomicBool = AtomicBool::new(false);
 /// A connected viewer, so ending one session never touches the others.
 struct SessionEntry {
     id: u64,
-    peer: String,
     over: Arc<AtomicBool>,
     /// `None` only in tests that do not open a real connection.
     sender: Option<Sender>,
@@ -99,14 +94,10 @@ static SESSIONS: Mutex<Vec<SessionEntry>> = Mutex::new(Vec::new());
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 /// Tick (ms) until which new connections are refused after too many wrong passwords.
 static LOCKED_UNTIL: AtomicU64 = AtomicU64::new(0);
-/// Tick (ms) until which new connections are refused after the emergency hotkey.
-static BLOCKED_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// The hidden monitor window, so the hotkey can be re-registered on its thread.
 static MONITOR_WINDOW: AtomicIsize = AtomicIsize::new(0);
 /// Whether the current hotkey could be registered (another program may hold it).
 static HOTKEY_OK: AtomicBool = AtomicBool::new(false);
-/// The window's state, so the hotkey and the timers can report what they did.
-static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
 
 fn now_ms() -> u64 {
     // SAFETY: no preconditions.
@@ -119,49 +110,21 @@ fn now_ms() -> u64 {
 /// only the one named here is ever allowed to move it.
 static CONTROLLER: Mutex<Option<u64>> = Mutex::new(None);
 
-/// Ends every current session from outside this module: the main window's own
-/// Disconnect button.
+/// Ends every current session from outside this module.
 pub fn request_disconnect() {
     for entry in SESSIONS.lock().unwrap().iter() {
         entry.over.store(true, Ordering::SeqCst);
     }
 }
 
-/// The emergency hotkey: end every session at once and refuse new connections, remembered
-/// viewers included, until [`resume_connections`] or the block runs out. This computer
-/// stays online, so a fresh connection attempt works again afterwards.
+/// The emergency hotkey (Ctrl+Shift+F12): end every active session at once. Each session
+/// ending stops its screen streaming and its remote mouse and keyboard, and closes its
+/// connection. This computer keeps running and stays registered, but nothing reconnects on
+/// its own: a viewer (authorized or not) only comes back when someone clicks Connect again,
+/// because the viewer never reconnects by itself. Nothing is shown on screen afterwards.
 pub fn emergency_disconnect() {
     request_disconnect();
-    let until = now_ms() + EMERGENCY_BLOCK_MS;
-    BLOCKED_UNTIL.store(until, Ordering::SeqCst);
     let _ = store::log_emergency();
-    if let Some(shared) = SHARED.get() {
-        shared.update(|v| {
-            v.blocked = true;
-            v.notice.clear();
-        });
-    }
-    // Lift the block on its own when the time is up, unless it was already lifted or set
-    // again since.
-    thread::spawn(move || {
-        thread::sleep(Duration::from_millis(EMERGENCY_BLOCK_MS));
-        if BLOCKED_UNTIL.load(Ordering::SeqCst) == until {
-            resume_connections();
-        }
-    });
-}
-
-/// Accept connections again after an emergency disconnect.
-pub fn resume_connections() {
-    BLOCKED_UNTIL.store(0, Ordering::SeqCst);
-    if let Some(shared) = SHARED.get() {
-        shared.update(|v| v.blocked = false);
-    }
-}
-
-/// Whether new connections are being refused after the emergency hotkey.
-pub fn is_blocked() -> bool {
-    now_ms() < BLOCKED_UNTIL.load(Ordering::SeqCst)
 }
 
 /// Whether new connections are being refused after too many wrong passwords.
@@ -194,24 +157,6 @@ unsafe fn register_hotkey(window: HWND) {
     HOTKEY_OK.store(ok, Ordering::SeqCst);
 }
 
-/// Connected viewers, for the main window to list: each one's address and whether it
-/// currently controls the mouse and keyboard.
-pub fn connected_viewers() -> Vec<(u64, String, bool)> {
-    let controller = *CONTROLLER.lock().unwrap();
-    SESSIONS
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|entry| (entry.id, entry.peer.clone(), controller == Some(entry.id)))
-        .collect()
-}
-
-/// Give one connected viewer the mouse and keyboard; every other one becomes view-only.
-/// Only the person at this computer can do this, from the main window.
-pub fn give_control(id: u64) {
-    *CONTROLLER.lock().unwrap() = Some(id);
-}
-
 /// Send clipboard text just copied at this computer to every connected viewer.
 fn broadcast_clipboard(text: String) {
     let message = HostMessage::Clipboard(text);
@@ -230,7 +175,6 @@ fn wide(text: &str) -> Vec<u16> {
 
 /// Start the background thread that keeps this computer reachable.
 pub fn start(shared: Arc<Shared>) {
-    let _ = SHARED.set(shared.clone());
     // Runs for as long as the program does: local-input tracking and the emergency
     // hotkey are not tied to any one session, since several can be active at once.
     let (ready_tx, ready_rx) = mpsc::channel();
@@ -297,17 +241,15 @@ fn spawn_handler(
 ) {
     let (shared, hub, identity) = (shared.clone(), hub.to_string(), identity.clone());
     thread::spawn(move || {
-        // Not answering at all is the point: after the emergency hotkey, or too many wrong
-        // passwords, nobody gets through until this computer accepts connections again.
-        if is_blocked() || is_locked_out() {
+        // Not answering at all is the point: after too many wrong passwords, nobody gets
+        // through until the short lockout passes.
+        if is_locked_out() {
             return;
         }
         let Ok(stream) = client::accept(&hub, &incoming.ticket) else {
             return;
         };
-        shared.begin_session();
         let outcome = handle(&shared, stream, &identity, id, &incoming);
-        shared.end_session();
         match outcome {
             Ok(()) => {}
             Err(error) => shared.update(|v| {
@@ -369,7 +311,7 @@ fn handle(
     }
     shared.update(|v| v.notice.clear());
     let started = Instant::now();
-    let outcome = session(sender, receiver, watcher, &peer);
+    let outcome = session(sender, receiver, watcher);
     let _ = store::log_session(&peer, started.elapsed().as_secs() / 60);
     outcome
 }
@@ -498,18 +440,18 @@ fn flush(sender: &Sender) {
     }
 }
 
-fn session(sender: Sender, receiver: Receiver, stream: TcpStream, peer: &str) -> Result<()> {
+fn session(sender: Sender, receiver: Receiver, stream: TcpStream) -> Result<()> {
     // 1 ms timer resolution for the session, so the short capture tick is real
     // (Windows otherwise rounds sleeps up to about 16 ms).
     // SAFETY: paired with timeEndPeriod below.
     unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) };
-    let result = session_inner(sender, receiver, stream, peer);
+    let result = session_inner(sender, receiver, stream);
     // SAFETY: matches the call above.
     unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
     result
 }
 
-fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream, peer: &str) -> Result<()> {
+fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream) -> Result<()> {
     // No local-priority guard, no session: without it a remote click could never be
     // overridden by the person actually sitting at this computer.
     if !MONITOR_READY.load(Ordering::SeqCst) {
@@ -522,13 +464,12 @@ fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream, peer: &s
     let over = Arc::new(AtomicBool::new(false));
     SESSIONS.lock().unwrap().push(SessionEntry {
         id,
-        peer: peer.to_string(),
         over: over.clone(),
         sender: Some(sender.clone()),
     });
     // The first viewer gets the mouse and keyboard so the common case (one viewer) just
-    // works; with more than one, the person at this computer can hand control to any of
-    // them from the main window (see `give_control`).
+    // works; with more than one, only this first one controls, and control passes to the
+    // next remaining viewer if it leaves.
     {
         let mut controller = CONTROLLER.lock().unwrap();
         if controller.is_none() {
@@ -1317,7 +1258,6 @@ mod tests {
     fn entry(id: u64, over: &Arc<AtomicBool>) -> SessionEntry {
         SessionEntry {
             id,
-            peer: "1.2.3.4".into(),
             over: over.clone(),
             sender: None,
         }
@@ -1341,10 +1281,11 @@ mod tests {
         SESSIONS.lock().unwrap().clear();
     }
 
-    /// The emergency hotkey ends every session, then refuses new connections until the
-    /// person at this computer resumes them; a fresh attempt is possible after that.
+    /// The emergency hotkey ends every active session. It imposes no lasting block: a
+    /// viewer comes back only by clicking Connect again, which this cannot simulate, so
+    /// the test checks the disconnect itself.
     #[test]
-    fn hotkey_ends_every_session_and_blocks_new_ones_until_resumed() {
+    fn hotkey_ends_every_session() {
         let _guard = exclusive();
         let flag = Arc::new(AtomicBool::new(false));
         SESSIONS.lock().unwrap().push(entry(1, &flag));
@@ -1355,9 +1296,6 @@ mod tests {
             flag.load(Ordering::SeqCst),
             "the hotkey must end every session"
         );
-        assert!(is_blocked(), "new connections must be refused afterwards");
-        resume_connections();
-        assert!(!is_blocked());
         SESSIONS.lock().unwrap().clear();
     }
 
@@ -1370,30 +1308,6 @@ mod tests {
         assert!(is_locked_out());
         thread::sleep(Duration::from_millis(80));
         assert!(!is_locked_out());
-    }
-
-    /// The person at this computer can hand control to a different connected viewer, and
-    /// only the viewer named in `CONTROLLER` is ever reported as controlling.
-    #[test]
-    fn give_control_switches_the_controller() {
-        let _guard = exclusive();
-        let over = Arc::new(AtomicBool::new(false));
-        SESSIONS
-            .lock()
-            .unwrap()
-            .extend([entry(10, &over), entry(11, &over)]);
-        give_control(10);
-        assert_eq!(
-            connected_viewers(),
-            vec![(10, "1.2.3.4".into(), true), (11, "1.2.3.4".into(), false)]
-        );
-        give_control(11);
-        assert_eq!(
-            connected_viewers(),
-            vec![(10, "1.2.3.4".into(), false), (11, "1.2.3.4".into(), true)]
-        );
-        SESSIONS.lock().unwrap().clear();
-        *CONTROLLER.lock().unwrap() = None;
     }
 
     /// Broadcasting never panics when a registered session has no sender (as in these

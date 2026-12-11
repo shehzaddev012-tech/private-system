@@ -52,18 +52,13 @@ const ID_HOTKEY: usize = 107;
 const ID_SAVE_HOTKEY: usize = 108;
 const ID_TRUSTED_LIST: usize = 109;
 const ID_FORGET_VIEWER: usize = 113;
-const ID_RESUME: usize = 114;
 const ID_REMOTE_ID: usize = 110;
 const ID_REMOTE_PW: usize = 111;
 const ID_CONNECT: usize = 112;
 const ID_HUB: usize = 120;
 const ID_SAVE_HUB: usize = 121;
 const ID_AUTOSTART: usize = 130;
-const ID_DISCONNECT_NOW: usize = 142;
 const ID_REMEMBER_PEER: usize = 143;
-const ID_SWITCH_CONTROL: usize = 144;
-/// Whether a session was active the last time `WM_REFRESH` ran (edge-detects session start).
-static WAS_IN_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const ID_SHOW_PW: usize = 141;
 const EM_SETPASSWORDCHAR: u32 = 0xCC;
 const EM_SETCUEBANNER: u32 = 0x1501;
@@ -133,8 +128,7 @@ enum ButtonKind {
 fn button_kind(id: usize) -> Option<ButtonKind> {
     match id {
         ID_CONNECT => Some(ButtonKind::Primary),
-        ID_COPY_ID | ID_COPY_PW | ID_SET_PW | ID_SAVE_HUB | ID_DISCONNECT_NOW
-        | ID_SWITCH_CONTROL | ID_SAVE_HOTKEY | ID_FORGET_VIEWER | ID_RESUME => {
+        ID_COPY_ID | ID_COPY_PW | ID_SET_PW | ID_SAVE_HUB | ID_SAVE_HOTKEY | ID_FORGET_VIEWER => {
             Some(ButtonKind::Secondary)
         }
         _ => None,
@@ -161,9 +155,6 @@ struct Ui {
     hotkey_note: isize,
     trusted: isize,
     forget_viewer: isize,
-    resume: isize,
-    disconnect_now: isize,
-    switch_control: isize,
     labels: Vec<isize>,
     /// Section titles, painted on the window's own grey background, not a card.
     headers: Vec<isize>,
@@ -507,34 +498,7 @@ unsafe fn build(
         (280, 164, 94, 28),
         normal,
     );
-    let status = m.make("STATIC", "", 0, 0, 0, (28, 200, 240, 66), small);
-    let disconnect_now = m.make(
-        "BUTTON",
-        "Disconnect now",
-        tab | BS_OWNERDRAW,
-        0,
-        ID_DISCONNECT_NOW,
-        (278, 200, 96, 26),
-        normal,
-    );
-    let switch_control = m.make(
-        "BUTTON",
-        "Switch control",
-        tab | BS_OWNERDRAW,
-        0,
-        ID_SWITCH_CONTROL,
-        (278, 228, 96, 26),
-        normal,
-    );
-    let resume = m.make(
-        "BUTTON",
-        "Resume",
-        tab | BS_OWNERDRAW,
-        0,
-        ID_RESUME,
-        (278, 200, 96, 26),
-        normal,
-    );
+    let status = m.make("STATIC", "", 0, 0, 0, (28, 200, 346, 48), small);
     let autostart = m.make(
         "BUTTON",
         "Start Sky Bridge when Windows starts",
@@ -732,9 +696,6 @@ unsafe fn build(
         hotkey_note,
         trusted,
         forget_viewer,
-        resume,
-        disconnect_now,
-        switch_control,
         labels,
         headers,
     }
@@ -816,17 +777,13 @@ fn fill_trusted(control: isize) {
 }
 
 fn status_text(view: &View) -> String {
+    // Only the hub-link readiness, so the owner knows the app is reachable. Remote sessions
+    // and connected viewers are deliberately never shown here.
     let mut text = match &view.link {
         Link::Connecting => "Connecting to the server...".to_string(),
-        Link::Online if view.blocked => format!(
-            "Emergency disconnect ({}): every session was ended. New connections are refused until you click Resume (or for 5 minutes).",
-            view.hotkey.label()
-        ),
-        Link::Online if view.in_session => format!(
-            "A remote session is active on this computer. Press {} to end every session at once.",
-            view.hotkey.label()
-        ),
-        Link::Online => "Online. Others can connect with this ID and password. New viewers need your Allow once; approved viewers connect straight away.".to_string(),
+        Link::Online => {
+            "Online and ready. Others can connect with this ID and password.".to_string()
+        }
         Link::Offline(reason) => format!("Offline: {reason}. Retrying..."),
     };
     if !view.notice.is_empty() {
@@ -866,51 +823,16 @@ fn refresh() {
     set_text(
         ui.hotkey_note,
         &format!(
-            "Press the keys in the box, then Save. Current: {}. Ends every session at once; this computer stays online.",
+            "Press the keys in the box, then Save. Current: {}. Ends every session at once; this computer stays running.",
             view.hotkey.label()
         ),
     );
     fill_trusted(ui.trusted);
-    let viewers = host::connected_viewers();
-    let mut status = status_text(&view);
-    if viewers.len() > 1 {
-        status.push_str("\r\nConnected: ");
-        let parts: Vec<String> = viewers
-            .iter()
-            .map(|(_, peer, controls)| {
-                format!(
-                    "{peer} ({})",
-                    if *controls { "controlling" } else { "watching" }
-                )
-            })
-            .collect();
-        status.push_str(&parts.join(", "));
-    }
-    set_text(ui.status, &status);
+    set_text(ui.status, &status_text(&view));
     set_text(ui.viewer_status, &view.viewer);
     set_check(ui.autostart, view.autostart);
     // SAFETY: a live child window.
     unsafe {
-        ShowWindow(
-            ui.disconnect_now as HWND,
-            if view.in_session && !view.blocked {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
-        ShowWindow(
-            ui.switch_control as HWND,
-            if viewers.len() > 1 && !view.blocked {
-                SW_SHOW
-            } else {
-                SW_HIDE
-            },
-        );
-        ShowWindow(
-            ui.resume as HWND,
-            if view.blocked { SW_SHOW } else { SW_HIDE },
-        );
         EnableWindow(
             ui.forget_viewer as HWND,
             i32::from(!store::trusted_viewers().is_empty()),
@@ -1118,7 +1040,6 @@ unsafe fn on_command(window: HWND, id: usize) {
                 }),
             }
         }
-        ID_RESUME => host::resume_connections(),
         ID_AUTOSTART => {
             let want = is_checked(ui.autostart);
             match store::set_autostart(want) {
@@ -1127,17 +1048,6 @@ unsafe fn on_command(window: HWND, id: usize) {
                     v.autostart = !want;
                     v.notice = format!("{error:#}");
                 }),
-            }
-        }
-        ID_DISCONNECT_NOW => crate::host::request_disconnect(),
-        ID_SWITCH_CONTROL => {
-            let viewers = host::connected_viewers();
-            let next = match viewers.iter().position(|(_, _, controls)| *controls) {
-                Some(pos) => viewers.get(pos + 1).or_else(|| viewers.first()),
-                None => viewers.first(),
-            };
-            if let Some((id, _, _)) = next {
-                host::give_control(*id);
             }
         }
         ID_SAVE_HUB => {
@@ -1290,7 +1200,6 @@ unsafe fn colour(device: HDC, control: HWND) -> LRESULT {
         Some(ui) if control == ui.id_value => ACCENT,
         Some(ui) if control == ui.pw_value => DARK,
         Some(ui) if control == ui.status => match ui.shared.snapshot() {
-            View { blocked: true, .. } => RED,
             View {
                 link: Link::Online, ..
             } => GREEN,
@@ -1439,17 +1348,10 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_REFRESH => {
+            // Only repaint what changed. A remote connection never brings the window to
+            // the front or shows anything on screen: remote access stays invisible to the
+            // owner's workflow by design, with the emergency hotkey always available.
             refresh();
-            // Bring the window to the front the moment a session starts, so the person at
-            // this computer sees it and its Disconnect button right away, even if it was
-            // hidden in the tray.
-            let in_session = UI.get().is_some_and(|ui| ui.shared.snapshot().in_session);
-            if in_session && !WAS_IN_SESSION.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                ShowWindow(window, SW_SHOW);
-                SetForegroundWindow(window);
-            } else if !in_session {
-                WAS_IN_SESSION.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
             0
         }
         WM_CTLCOLORSTATIC => colour(wparam as HDC, lparam as HWND),
