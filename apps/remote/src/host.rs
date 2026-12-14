@@ -562,23 +562,31 @@ fn session_body(
 
 /// Screen quality steps, best first: JPEG quality and scale (percent of full size).
 ///
-/// The top steps keep full resolution and only lower the JPEG quality. The lower steps
-/// also shrink the picture, which is what makes a busy, constantly-changing screen (a
-/// video, fast scrolling) fit down a slow link: a full-screen update that is ~570 KB at
-/// full resolution is only ~55 KB at the bottom step, so it reaches the viewer about ten
-/// times sooner. A shrunk picture looks soft while it moves; as soon as that part of the
-/// screen stops changing it is resent sharp at full resolution (see the sharpening below),
-/// so still text and windows end up crisp.
+/// Quality comes first: the first six steps keep full resolution and only lower the JPEG
+/// quality, so text and interfaces stay readable. Only the last two steps also shrink the
+/// picture, and never below 65% — enough to roughly halve a busy full-screen update when
+/// the link genuinely cannot keep up, without turning the screen to mush. The moment the
+/// screen goes still, the pace snaps back to full resolution (see [`Pace::decide`]) and
+/// the sharpening below repaints it crisp.
 const LEVELS: [(u8, usize); 8] = [
-    (82, 100),
-    (74, 100),
-    (66, 100),
-    (58, 85),
-    (52, 70),
-    (46, 55),
-    (40, 42),
-    (34, 32),
+    (85, 100),
+    (76, 100),
+    (67, 100),
+    (58, 100),
+    (50, 100),
+    (43, 100),
+    (38, 82),
+    (34, 65),
 ];
+
+/// The lowest step that still has full resolution, for snapping back when the screen
+/// stops moving.
+fn full_res_floor() -> usize {
+    LEVELS
+        .iter()
+        .rposition(|&(_, percent)| percent == 100)
+        .unwrap_or(0)
+}
 
 /// Quality used to resend parts of the screen that stopped changing.
 const SHARP_QUALITY: u8 = 95;
@@ -607,33 +615,48 @@ impl Pace {
         }
     }
 
-    /// Returns `Some(new level)` when it should change. Reacts quickly so a sudden burst of
-    /// screen change (opening a window, a video starting) catches up in about a second
-    /// rather than tens of seconds, then returns to full quality gently once the link is
-    /// idle, so the picture does not flicker between sharp and soft.
-    fn decide(&mut self, stats: LinkStats) -> Option<usize> {
+    /// Returns `Some(new level)` when it should change. `moving` says whether the screen
+    /// changed in the last moment.
+    ///
+    /// Quality only ever drops while the screen is actually moving and the link is behind;
+    /// the moment it goes still, any resolution loss snaps straight back to full size so
+    /// text is readable again at once, and quality climbs back whenever the link shows
+    /// headroom. The drop and rise thresholds leave a gap between them, so the level does
+    /// not flap between sharp and soft.
+    fn decide(&mut self, stats: LinkStats, moving: bool) -> Option<usize> {
         let now = Instant::now();
-        if now.duration_since(self.checked) < Duration::from_millis(150) || stats.bandwidth <= 0.0 {
+        if now.duration_since(self.checked) < Duration::from_millis(150) {
             return None;
         }
         self.checked = now;
+        let since = now.duration_since(self.changed);
+        // Still screen at a shrunken size: back to full resolution right away. Nothing new
+        // is competing for the link, so the one full-size repaint can take its time.
+        if !moving && LEVELS[self.level].1 < 100 && since > Duration::from_millis(400) {
+            self.level = full_res_floor();
+            self.changed = now;
+            return Some(self.level);
+        }
+        if stats.bandwidth <= 0.0 {
+            return None;
+        }
         // Seconds of screen data not yet delivered, and seconds one update takes.
         let backlog = (stats.queued_bulk as f64 + stats.in_flight as f64) / stats.bandwidth;
         let per_frame = self.frame_bytes / stats.bandwidth;
-        let since = now.duration_since(self.changed);
         let last = LEVELS.len() - 1;
-        let next = if (backlog > 1.0 || per_frame > 0.4) && self.level < last {
-            // A long way behind: drop several steps at once to catch up fast.
-            (self.level + 3).min(last)
-        } else if (backlog > 0.35 || per_frame > 0.15)
+        let next = if moving && (backlog > 1.5 || per_frame > 0.8) && self.level < last {
+            // A long way behind: drop two steps at once to catch up fast.
+            (self.level + 2).min(last)
+        } else if moving
+            && (backlog > 0.5 || per_frame > 0.25)
             && self.level < last
-            && since > Duration::from_millis(200)
+            && since > Duration::from_millis(250)
         {
             self.level + 1
-        } else if backlog < 0.08
-            && per_frame < 0.04
+        } else if backlog < 0.1
+            && per_frame < 0.1
             && self.level > 0
-            && since > Duration::from_secs(2)
+            && since > Duration::from_millis(1500)
         {
             self.level - 1
         } else {
@@ -657,6 +680,8 @@ fn capture_loop(
     let mut sent = 0u64;
     let mut pace = Pace::new();
     let mut reported = Instant::now();
+    // When tiles last actually changed, so the pace knows moving from still.
+    let mut last_change = Instant::now();
     // Quality each tile was last sent at, and when it last changed.
     let mut sharpness: std::collections::HashMap<(usize, usize), (u8, Instant)> =
         std::collections::HashMap::new();
@@ -674,7 +699,8 @@ fn capture_loop(
         let busy = now.saturating_sub(LAST_REMOTE_INPUT.load(Ordering::Relaxed)) < BUSY_FOR_MS;
         thread::sleep(if busy { BUSY_TICK } else { IDLE_TICK });
         let stats = sender.stats();
-        if let Some(level) = pace.decide(stats) {
+        let moving = last_change.elapsed() < Duration::from_millis(500);
+        if let Some(level) = pace.decide(stats, moving) {
             // A sharper step repaints everything; a different size must too.
             previous = None;
             let _ = level;
@@ -725,6 +751,9 @@ fn capture_loop(
             sharpness.clear();
         }
         let changed = screen::changed_tiles(previous.as_ref(), &now);
+        if !changed.is_empty() {
+            last_change = Instant::now();
+        }
         let frame = if changed.is_empty() {
             // Nothing moved: while the link is idle, resend blurry parts sharply.
             let idle = stats.queued_bulk == 0
@@ -755,12 +784,14 @@ fn capture_loop(
             frame
         };
         if let Some(frame) = frame {
-            // Never put a picture on the wire that would take long to arrive: if this one
-            // would, drop a quality step and send the current screen smaller instead, so a
-            // single big change (opening a window, a page load) is not seconds late. At the
-            // lowest step it goes as it is.
-            if stats.bandwidth > 0.0
-                && frame.len() as f64 / stats.bandwidth > 0.5
+            // While the screen is moving, never put a picture on the wire that would take
+            // long to arrive: if this one would, drop a quality step and send the current
+            // screen smaller instead, so a single big change (opening a window, a page
+            // load) is not seconds late. A still screen is exempt: its one repaint can
+            // take its time, since nothing newer is waiting behind it.
+            if moving
+                && stats.bandwidth > 0.0
+                && frame.len() as f64 / stats.bandwidth > 0.8
                 && pace.level + 1 < LEVELS.len()
             {
                 pace.level += 1;
@@ -1345,5 +1376,69 @@ mod tests {
         SESSIONS.lock().unwrap().push(entry(20, &over));
         broadcast_clipboard("copied".into());
         SESSIONS.lock().unwrap().clear();
+    }
+
+    fn link(bandwidth: f64, queued_bulk: usize) -> LinkStats {
+        LinkStats {
+            bandwidth,
+            queued_bulk,
+            ..Default::default()
+        }
+    }
+
+    /// Rewinds the pace's cooldowns so a test does not have to sleep through them.
+    fn ready(pace: &mut Pace) {
+        pace.checked -= Duration::from_secs(5);
+        pace.changed -= Duration::from_secs(5);
+    }
+
+    /// The ladder only shrinks the picture in its last steps, never below 65%, and there
+    /// is a full-resolution step to snap back to.
+    #[test]
+    fn levels_keep_resolution_until_the_end() {
+        assert!(LEVELS[..=full_res_floor()]
+            .iter()
+            .all(|&(_, percent)| percent == 100));
+        assert!(LEVELS[full_res_floor() + 1..]
+            .iter()
+            .all(|&(_, percent)| (65..100).contains(&percent)));
+    }
+
+    /// Quality only drops while the screen is actually moving: a slow link alone must not
+    /// blur a screen nobody is changing.
+    #[test]
+    fn pace_drops_only_while_moving() {
+        let mut pace = Pace::new();
+        pace.frame_bytes = 100_000.0; // a second per frame on this link
+        ready(&mut pace);
+        assert_eq!(pace.decide(link(100_000.0, 0), false), None);
+        ready(&mut pace);
+        let dropped = pace.decide(link(100_000.0, 0), true);
+        assert!(dropped.is_some_and(|level| level > 0), "{dropped:?}");
+    }
+
+    /// The moment the screen goes still at a shrunken size, it snaps straight back to a
+    /// full-resolution step, so text is readable again at once.
+    #[test]
+    fn pace_snaps_to_full_resolution_when_still() {
+        let mut pace = Pace::new();
+        pace.level = LEVELS.len() - 1;
+        ready(&mut pace);
+        let snapped = pace.decide(link(0.0, 0), false);
+        assert_eq!(snapped, Some(full_res_floor()));
+        assert_eq!(LEVELS[pace.level].1, 100);
+    }
+
+    /// Far behind, the pace falls fast but never past the last step.
+    #[test]
+    fn pace_heavy_drop_stays_in_range() {
+        let mut pace = Pace::new();
+        pace.level = LEVELS.len() - 2;
+        pace.frame_bytes = 500_000.0;
+        ready(&mut pace);
+        assert_eq!(
+            pace.decide(link(100_000.0, 400_000), true),
+            Some(LEVELS.len() - 1)
+        );
     }
 }

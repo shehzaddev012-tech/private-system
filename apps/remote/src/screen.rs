@@ -521,21 +521,30 @@ mod tests {
                 .unwrap()
                 .map_or(0, |v| v.len())
         };
-        let old_worst = bytes(25, 100);
-        let new_worst = bytes(34, 32);
+        let original = bytes(25, 100);
+        let too_blurry = bytes(34, 32);
+        let balanced = bytes(34, 65);
         eprintln!(
-            "busy screen, old lowest level (q25, 100% res): {} KB",
-            old_worst / 1024
+            "busy screen at the lowest step:  pre-fix (q25, 100%): {} KB",
+            original / 1024
         );
         eprintln!(
-            "busy screen, new lowest level (q34,  32% res): {} KB",
-            new_worst / 1024
+            "  over-aggressive  (q34,  32%): {} KB (deployed round that looked blurry)",
+            too_blurry / 1024
+        );
+        eprintln!(
+            "  balanced bottom  (q34,  65%): {} KB (current)",
+            balanced / 1024
         );
         assert!(
-            new_worst * 2 < old_worst,
-            "downscaling must markedly shrink a busy screen: new {} vs old {} bytes",
-            new_worst,
-            old_worst
+            balanced * 2 < original,
+            "the balanced bottom must still clearly shrink a busy screen: {} vs {} bytes",
+            balanced,
+            original
+        );
+        assert!(
+            balanced > too_blurry,
+            "the balanced bottom keeps more detail than the over-aggressive one"
         );
     }
 
