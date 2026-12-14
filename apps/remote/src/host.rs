@@ -78,6 +78,11 @@ const IDLE_SESSION_TIMEOUT_MS: u64 = 20 * 60 * 1000;
 const HOTKEY_ID: i32 = 1;
 
 static LAST_LOCAL_INPUT: AtomicU64 = AtomicU64::new(0);
+/// When a key injected on behalf of the remote viewer last went in (GetTickCount64 ms).
+/// The emergency hotkey belongs to the person at this computer alone, so a hotkey firing
+/// on our own injected keystroke (a viewer typing Ctrl+O into some remote program) is
+/// ignored.
+static LAST_INJECTED_KEY: AtomicU64 = AtomicU64::new(0);
 /// Whether [`session_monitor`]'s hooks are installed; a session may only start once this
 /// is true, since without them remote input could never be overridden locally.
 static MONITOR_READY: AtomicBool = AtomicBool::new(false);
@@ -311,6 +316,12 @@ fn handle(
         }
     }
     shared.update(|v| v.notice.clear());
+    // A healthy viewer sends something at least every ten seconds (its keepalive ping),
+    // so only a FULL 45 seconds of silence ends the session: a short network hiccup just
+    // delivers the queued pings late and nothing happens. Without this, a session whose
+    // network truly vanished lingers for many minutes, wasting the link on frames nobody
+    // receives.
+    let _ = watcher.set_read_timeout(Some(Duration::from_secs(45)));
     let started = Instant::now();
     let outcome = session(sender, receiver, watcher);
     let _ = store::log_session(&peer, started.elapsed().as_secs() / 60);
@@ -468,24 +479,19 @@ fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream) -> Resul
         over: over.clone(),
         sender: Some(sender.clone()),
     });
-    // The first viewer gets the mouse and keyboard so the common case (one viewer) just
-    // works; with more than one, only this first one controls, and control passes to the
-    // next remaining viewer if it leaves.
-    {
-        let mut controller = CONTROLLER.lock().unwrap();
-        if controller.is_none() {
-            *controller = Some(id);
-        }
-    }
+    // The newest connection always takes the mouse and keyboard. Whoever just typed the
+    // password and clicked Connect expects to be in control; in particular, after a
+    // network drop the dead session lingers here for a while, and the reconnect must not
+    // sit watching with its input ignored until that corpse times out.
+    *CONTROLLER.lock().unwrap() = Some(id);
     let result = session_body(&sender, receiver, &stream, &over, id);
     over.store(true, Ordering::SeqCst);
     SESSIONS.lock().unwrap().retain(|entry| entry.id != id);
     // Someone has to be handed control when the person holding it leaves, otherwise it
-    // is lost forever; the next remaining viewer, if any, is as good a default as the
-    // person at this computer can make without being asked.
+    // is lost forever; the newest remaining viewer, if any, is the best default.
     let mut controller = CONTROLLER.lock().unwrap();
     if *controller == Some(id) {
-        *controller = SESSIONS.lock().unwrap().first().map(|entry| entry.id);
+        *controller = SESSIONS.lock().unwrap().last().map(|entry| entry.id);
     }
     drop(controller);
     result
@@ -1148,6 +1154,8 @@ fn send_button(button: u8, down: bool) {
 }
 
 fn send_key(scan: u16, extended: bool, down: bool) {
+    // SAFETY: no preconditions.
+    LAST_INJECTED_KEY.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
     let mut flags = KEYEVENTF_SCANCODE;
     if extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
@@ -1252,7 +1260,16 @@ unsafe extern "system" fn monitor_proc(
 ) -> LRESULT {
     match message {
         WM_HOTKEY => {
-            emergency_disconnect();
+            // Only the person at this computer may fire it: a hotkey arriving right on
+            // the heels of a key we injected for the viewer is the viewer typing, not
+            // the owner pressing the emergency combination at the real keyboard.
+            // SAFETY: no preconditions.
+            let just_injected = unsafe { GetTickCount64() }
+                .saturating_sub(LAST_INJECTED_KEY.load(Ordering::Relaxed))
+                < 150;
+            if !just_injected {
+                emergency_disconnect();
+            }
             0
         }
         WM_APPLY_HOTKEY => {
@@ -1346,6 +1363,34 @@ mod tests {
         assert!(is_locked_out());
         thread::sleep(Duration::from_millis(80));
         assert!(!is_locked_out());
+    }
+
+    /// A hotkey firing right after a key we injected for the viewer is the viewer
+    /// typing Ctrl+O remotely, and must not end the sessions; one firing with no recent
+    /// injection is the person at this computer, and must.
+    #[test]
+    fn hotkey_ignores_remotely_typed_combinations() {
+        let _guard = exclusive();
+        let flag = Arc::new(AtomicBool::new(false));
+        SESSIONS.lock().unwrap().push(entry(30, &flag));
+        // SAFETY: for WM_HOTKEY, monitor_proc only reads LAST_INJECTED_KEY and flips
+        // session flags; it does not touch `window` or `lparam`.
+        unsafe {
+            LAST_INJECTED_KEY.store(GetTickCount64(), Ordering::Relaxed);
+            monitor_proc(ptr::null_mut(), WM_HOTKEY, HOTKEY_ID as usize, 0);
+            assert!(
+                !flag.load(Ordering::SeqCst),
+                "a remotely typed hotkey must be ignored"
+            );
+            LAST_INJECTED_KEY.store(0, Ordering::Relaxed);
+            monitor_proc(ptr::null_mut(), WM_HOTKEY, HOTKEY_ID as usize, 0);
+        }
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "the local person's hotkey must still end every session"
+        );
+        SESSIONS.lock().unwrap().clear();
+        LAST_INJECTED_KEY.store(0, Ordering::Relaxed);
     }
 
     /// Broadcasting never panics when a registered session has no sender (as in these
