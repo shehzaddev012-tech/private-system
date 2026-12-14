@@ -1015,4 +1015,118 @@ mod tests {
             "link underused: {throughput:.0} B/s"
         );
     }
+
+    /// Measures how far behind the viewer's newest screen is, under a bandwidth-limited
+    /// link, for a given cap on frames in flight. This is the capture-to-receipt lag the
+    /// person at the viewer feels. Models the host's capture gate: a new screen is only
+    /// sent once the last one is on its way and the viewer is at most `cap` frames behind,
+    /// and the viewer acknowledges each one (like its `FrameDone`).
+    fn frame_lag(cap: u64, rate: f64, delay: Duration, frame_bytes: usize) -> (Duration, Duration) {
+        let identity = Identity::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = slow_link(listener.local_addr().unwrap(), rate, delay);
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            host_handshake(stream, &identity, &[7; 32]).unwrap()
+        });
+        let (viewer_tx, mut viewer_rx) = viewer_handshake(
+            TcpStream::connect(slow).unwrap(),
+            &Identity::generate(),
+            &[7; 32],
+        )
+        .unwrap();
+        let (host_tx, mut host_rx, _) = host.join().unwrap();
+
+        let epoch = Instant::now();
+        let drawn = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let ack_drawn = drawn.clone();
+        // The host learns the viewer has shown a frame from its acknowledgements.
+        let acks = thread::spawn(move || {
+            while host_rx.receive().is_ok() {
+                ack_drawn.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let running = Arc::new(AtomicBool::new(true));
+        let send_flag = running.clone();
+        let send_tx = host_tx.clone();
+        let send_drawn = drawn.clone();
+        let sender = thread::spawn(move || {
+            let mut sent = 0u64;
+            while send_flag.load(Ordering::SeqCst) {
+                if send_tx.queued(Lane::Bulk) > 0 || sent - send_drawn.load(Ordering::SeqCst) >= cap
+                {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                let mut msg = vec![0u8; frame_bytes];
+                let stamp = epoch.elapsed().as_micros() as u64;
+                msg[..8].copy_from_slice(&stamp.to_be_bytes());
+                if send_tx.send(Lane::Bulk, msg).is_err() {
+                    break;
+                }
+                sent += 1;
+            }
+        });
+
+        let mut lags = Vec::new();
+        let warmup = Duration::from_secs(1);
+        while epoch.elapsed() < Duration::from_secs(4) {
+            let Ok((lane, data)) = viewer_rx.receive() else {
+                break;
+            };
+            if lane != Lane::Bulk {
+                continue;
+            }
+            // Acknowledge, like the viewer's FrameDone, so the host's `drawn` advances.
+            let _ = viewer_tx.send(Lane::Control, vec![1]);
+            if epoch.elapsed() < warmup {
+                continue;
+            }
+            let stamp = u64::from_be_bytes(data[..8].try_into().unwrap());
+            let now = epoch.elapsed().as_micros() as u64;
+            lags.push(Duration::from_micros(now.saturating_sub(stamp)));
+        }
+        running.store(false, Ordering::SeqCst);
+        host_tx.shutdown();
+        viewer_tx.shutdown();
+        let _ = (acks.join(), sender.join());
+
+        let max = lags.iter().copied().max().unwrap_or_default();
+        let avg = if lags.is_empty() {
+            Duration::ZERO
+        } else {
+            lags.iter().sum::<Duration>() / lags.len() as u32
+        };
+        (avg, max)
+    }
+
+    /// The capture gate already serializes to about one frame in flight, so the lag the
+    /// viewer feels is one frame's transmit time: it is set by how BIG each screen is, not
+    /// by the in-flight cap. On a 1 Mbit/s link a 400 KB full-quality screen lags seconds
+    /// behind, while the same screen sent small (as the pace shrinks it under load) arrives
+    /// quickly. This is why the fix shrinks frames rather than touching the cap.
+    #[test]
+    fn smaller_screens_reach_the_viewer_sooner() {
+        let (rate, delay) = (125_000.0, Duration::from_millis(25));
+        // The busy full-screen sizes the screen codec test measures: ~574 KB at the old
+        // lowest level, ~56 KB once downscaling is allowed.
+        let big = frame_lag(3, rate, delay, 574_000);
+        let small = frame_lag(3, rate, delay, 56_000);
+        eprintln!(
+            "574 KB screen (old lowest level): average lag {:?}, worst {:?}",
+            big.0, big.1
+        );
+        eprintln!(
+            " 56 KB screen (new lowest level): average lag {:?}, worst {:?}",
+            small.0, small.1
+        );
+        // The in-flight cap does not change the lag; the frame size does.
+        assert!(
+            small.1 * 4 < big.1,
+            "a screen a tenth the size must reach the viewer far sooner: small {:?} vs big {:?}",
+            small.1,
+            big.1
+        );
+    }
 }

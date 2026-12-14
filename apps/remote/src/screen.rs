@@ -487,6 +487,58 @@ mod tests {
             .all(|(a, b)| (0..3).all(|i| a[i].abs_diff(b[i]) <= 6))
     }
 
+    /// A synthetic 1080p screen with detail in every tile, like video or scrolling, where
+    /// the whole screen changes at once. Measures the encoded size the viewer must receive
+    /// at the old lowest level (quality 25, full resolution) versus a downscaled level
+    /// (quality 34 at 32% resolution). Smaller bytes mean proportionally lower lag.
+    #[test]
+    fn downscaling_shrinks_a_busy_screen() {
+        let (w, h) = (1920usize, 1080usize);
+        let mut pixels = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let v = ((x * 7 + y * 13) ^ (x >> 2) ^ (y >> 1)) as u8;
+                pixels[i] = v;
+                pixels[i + 1] = v.wrapping_add(80);
+                pixels[i + 2] = v.wrapping_mul(3);
+                pixels[i + 3] = 255;
+            }
+        }
+        let full = Image {
+            width: w,
+            height: h,
+            pixels,
+        };
+        let bytes = |q: u8, percent: usize| {
+            let img = if percent < 100 {
+                resize(&full, w * percent / 100, h * percent / 100)
+            } else {
+                full.clone()
+            };
+            let tiles = changed_tiles(None, &img);
+            encode_tiles(&img, &tiles, q)
+                .unwrap()
+                .map_or(0, |v| v.len())
+        };
+        let old_worst = bytes(25, 100);
+        let new_worst = bytes(34, 32);
+        eprintln!(
+            "busy screen, old lowest level (q25, 100% res): {} KB",
+            old_worst / 1024
+        );
+        eprintln!(
+            "busy screen, new lowest level (q34,  32% res): {} KB",
+            new_worst / 1024
+        );
+        assert!(
+            new_worst * 2 < old_worst,
+            "downscaling must markedly shrink a busy screen: new {} vs old {} bytes",
+            new_worst,
+            old_worst
+        );
+    }
+
     #[test]
     fn only_changes_are_sent_and_colours_survive() {
         let first = solid(300, 200, [200, 100, 30, 255]);

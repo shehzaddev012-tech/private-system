@@ -311,8 +311,8 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
                         format!("{kbps} kbit/s")
                     };
                     let mut line = format!(
-                        "{speed}   ·   {rtt_ms} ms   ·   picture quality {}/7",
-                        7 - u32::from(level)
+                        "{speed}   ·   {rtt_ms} ms   ·   picture quality {}/8",
+                        8 - u32::from(level).min(8)
                     );
                     if let Some((notice, at)) = NOTICE.lock().ok().and_then(|n| n.clone()) {
                         if at.elapsed() < NOTICE_FOR {

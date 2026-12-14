@@ -562,16 +562,22 @@ fn session_body(
 
 /// Screen quality steps, best first: JPEG quality and scale (percent of full size).
 ///
-/// The size always stays 100%: a smaller picture can never be made sharp again, whereas
-/// lower-quality tiles are resent sharply as soon as that part of the screen is still.
-const LEVELS: [(u8, usize); 7] = [
-    (80, 100),
-    (68, 100),
-    (58, 100),
-    (48, 100),
-    (40, 100),
-    (32, 100),
-    (25, 100),
+/// The top steps keep full resolution and only lower the JPEG quality. The lower steps
+/// also shrink the picture, which is what makes a busy, constantly-changing screen (a
+/// video, fast scrolling) fit down a slow link: a full-screen update that is ~570 KB at
+/// full resolution is only ~55 KB at the bottom step, so it reaches the viewer about ten
+/// times sooner. A shrunk picture looks soft while it moves; as soon as that part of the
+/// screen stops changing it is resent sharp at full resolution (see the sharpening below),
+/// so still text and windows end up crisp.
+const LEVELS: [(u8, usize); 8] = [
+    (82, 100),
+    (74, 100),
+    (66, 100),
+    (58, 85),
+    (52, 70),
+    (46, 55),
+    (40, 42),
+    (34, 32),
 ];
 
 /// Quality used to resend parts of the screen that stopped changing.
@@ -601,10 +607,13 @@ impl Pace {
         }
     }
 
-    /// Returns `Some(new level)` when it should change.
+    /// Returns `Some(new level)` when it should change. Reacts quickly so a sudden burst of
+    /// screen change (opening a window, a video starting) catches up in about a second
+    /// rather than tens of seconds, then returns to full quality gently once the link is
+    /// idle, so the picture does not flicker between sharp and soft.
     fn decide(&mut self, stats: LinkStats) -> Option<usize> {
         let now = Instant::now();
-        if now.duration_since(self.checked) < Duration::from_millis(500) || stats.bandwidth <= 0.0 {
+        if now.duration_since(self.checked) < Duration::from_millis(150) || stats.bandwidth <= 0.0 {
             return None;
         }
         self.checked = now;
@@ -612,15 +621,19 @@ impl Pace {
         let backlog = (stats.queued_bulk as f64 + stats.in_flight as f64) / stats.bandwidth;
         let per_frame = self.frame_bytes / stats.bandwidth;
         let since = now.duration_since(self.changed);
-        let next = if (backlog > 0.4 || per_frame > 0.15)
-            && self.level + 1 < LEVELS.len()
-            && since > Duration::from_millis(700)
+        let last = LEVELS.len() - 1;
+        let next = if (backlog > 1.0 || per_frame > 0.4) && self.level < last {
+            // A long way behind: drop several steps at once to catch up fast.
+            (self.level + 3).min(last)
+        } else if (backlog > 0.35 || per_frame > 0.15)
+            && self.level < last
+            && since > Duration::from_millis(200)
         {
             self.level + 1
-        } else if backlog < 0.1
-            && per_frame < 0.05
+        } else if backlog < 0.08
+            && per_frame < 0.04
             && self.level > 0
-            && since > Duration::from_secs(3)
+            && since > Duration::from_secs(2)
         {
             self.level - 1
         } else {
@@ -742,6 +755,19 @@ fn capture_loop(
             frame
         };
         if let Some(frame) = frame {
+            // Never put a picture on the wire that would take long to arrive: if this one
+            // would, drop a quality step and send the current screen smaller instead, so a
+            // single big change (opening a window, a page load) is not seconds late. At the
+            // lowest step it goes as it is.
+            if stats.bandwidth > 0.0
+                && frame.len() as f64 / stats.bandwidth > 0.5
+                && pace.level + 1 < LEVELS.len()
+            {
+                pace.level += 1;
+                pace.changed = Instant::now();
+                previous = None;
+                continue;
+            }
             if post(sender, HostMessage::Frame(frame)).is_err() {
                 break;
             }
