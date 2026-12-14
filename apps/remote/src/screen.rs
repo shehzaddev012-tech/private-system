@@ -488,11 +488,10 @@ mod tests {
     }
 
     /// A synthetic 1080p screen with detail in every tile, like video or scrolling, where
-    /// the whole screen changes at once. Measures the encoded size the viewer must receive
-    /// at the old lowest level (quality 25, full resolution) versus a downscaled level
-    /// (quality 34 at 32% resolution). Smaller bytes mean proportionally lower lag.
+    /// the whole screen changes at once. Measures the encoded size across the quality
+    /// ladder at the fixed full resolution. Smaller bytes mean proportionally lower lag.
     #[test]
-    fn downscaling_shrinks_a_busy_screen() {
+    fn quality_steps_shrink_a_busy_screen() {
         let (w, h) = (1920usize, 1080usize);
         let mut pixels = vec![0u8; w * h * 4];
         for y in 0..h {
@@ -521,30 +520,24 @@ mod tests {
                 .unwrap()
                 .map_or(0, |v| v.len())
         };
-        let original = bytes(25, 100);
-        let too_blurry = bytes(34, 32);
-        let balanced = bytes(34, 65);
+        let top = bytes(85, 100);
+        let mid = bytes(50, 100);
+        let bottom = bytes(28, 100);
         eprintln!(
-            "busy screen at the lowest step:  pre-fix (q25, 100%): {} KB",
-            original / 1024
+            "busy 1080p screen, top step    (q85, 100%): {} KB",
+            top / 1024
         );
         eprintln!(
-            "  over-aggressive  (q34,  32%): {} KB (deployed round that looked blurry)",
-            too_blurry / 1024
+            "busy 1080p screen, middle step (q50, 100%): {} KB",
+            mid / 1024
         );
         eprintln!(
-            "  balanced bottom  (q34,  65%): {} KB (current)",
-            balanced / 1024
+            "busy 1080p screen, bottom step (q28, 100%): {} KB",
+            bottom / 1024
         );
         assert!(
-            balanced * 2 < original,
-            "the balanced bottom must still clearly shrink a busy screen: {} vs {} bytes",
-            balanced,
-            original
-        );
-        assert!(
-            balanced > too_blurry,
-            "the balanced bottom keeps more detail than the over-aggressive one"
+            bottom * 2 < top,
+            "the bottom step must clearly shrink a busy screen: {bottom} vs {top} bytes"
         );
     }
 

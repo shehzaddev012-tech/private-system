@@ -562,12 +562,11 @@ fn session_body(
 
 /// Screen quality steps, best first: JPEG quality and scale (percent of full size).
 ///
-/// Quality comes first: the first six steps keep full resolution and only lower the JPEG
-/// quality, so text and interfaces stay readable. Only the last two steps also shrink the
-/// picture, and never below 65% — enough to roughly halve a busy full-screen update when
-/// the link genuinely cannot keep up, without turning the screen to mush. The moment the
-/// screen goes still, the pace snaps back to full resolution (see [`Pace::decide`]) and
-/// the sharpening below repaints it crisp.
+/// The size stays 100% at every step: changing the resolution mid-session made the
+/// picture visibly jump between soft and sharp, and text upscaled from a smaller capture
+/// never reads well. Only the JPEG quality adapts, which the eye reads as mild softness
+/// in moving areas, and the sharpening below repaints anything that goes still at
+/// quality 95 and full resolution, so the screen is crisp whenever it matters.
 const LEVELS: [(u8, usize); 8] = [
     (85, 100),
     (76, 100),
@@ -575,18 +574,9 @@ const LEVELS: [(u8, usize); 8] = [
     (58, 100),
     (50, 100),
     (43, 100),
-    (38, 82),
-    (34, 65),
+    (36, 100),
+    (28, 100),
 ];
-
-/// The lowest step that still has full resolution, for snapping back when the screen
-/// stops moving.
-fn full_res_floor() -> usize {
-    LEVELS
-        .iter()
-        .rposition(|&(_, percent)| percent == 100)
-        .unwrap_or(0)
-}
 
 /// Quality used to resend parts of the screen that stopped changing.
 const SHARP_QUALITY: u8 = 95;
@@ -618,11 +608,9 @@ impl Pace {
     /// Returns `Some(new level)` when it should change. `moving` says whether the screen
     /// changed in the last moment.
     ///
-    /// Quality only ever drops while the screen is actually moving and the link is behind;
-    /// the moment it goes still, any resolution loss snaps straight back to full size so
-    /// text is readable again at once, and quality climbs back whenever the link shows
-    /// headroom. The drop and rise thresholds leave a gap between them, so the level does
-    /// not flap between sharp and soft.
+    /// Quality only ever drops while the screen is actually moving and the link is behind,
+    /// and climbs back whenever the link shows headroom. The drop and rise thresholds
+    /// leave a gap between them, so the level does not flap between sharp and soft.
     fn decide(&mut self, stats: LinkStats, moving: bool) -> Option<usize> {
         let now = Instant::now();
         if now.duration_since(self.checked) < Duration::from_millis(150) {
@@ -630,13 +618,6 @@ impl Pace {
         }
         self.checked = now;
         let since = now.duration_since(self.changed);
-        // Still screen at a shrunken size: back to full resolution right away. Nothing new
-        // is competing for the link, so the one full-size repaint can take its time.
-        if !moving && LEVELS[self.level].1 < 100 && since > Duration::from_millis(400) {
-            self.level = full_res_floor();
-            self.changed = now;
-            return Some(self.level);
-        }
         if stats.bandwidth <= 0.0 {
             return None;
         }
@@ -700,11 +681,10 @@ fn capture_loop(
         thread::sleep(if busy { BUSY_TICK } else { IDLE_TICK });
         let stats = sender.stats();
         let moving = last_change.elapsed() < Duration::from_millis(500);
-        if let Some(level) = pace.decide(stats, moving) {
-            // A sharper step repaints everything; a different size must too.
-            previous = None;
-            let _ = level;
-        }
+        // A level change needs no repaint of its own: tiles that keep changing pick up
+        // the new quality by themselves, and the sharpening repaints whatever goes still.
+        // Not forcing a full-screen resend here is what keeps quality changes invisible.
+        let _ = pace.decide(stats, moving);
         if reported.elapsed() >= Duration::from_secs(1) {
             reported = Instant::now();
             let _ = post(
@@ -1392,16 +1372,11 @@ mod tests {
         pace.changed -= Duration::from_secs(5);
     }
 
-    /// The ladder only shrinks the picture in its last steps, never below 65%, and there
-    /// is a full-resolution step to snap back to.
+    /// The picture is never resized by the ladder: every step keeps full resolution, so
+    /// the viewer never sees the screen jump between sizes.
     #[test]
-    fn levels_keep_resolution_until_the_end() {
-        assert!(LEVELS[..=full_res_floor()]
-            .iter()
-            .all(|&(_, percent)| percent == 100));
-        assert!(LEVELS[full_res_floor() + 1..]
-            .iter()
-            .all(|&(_, percent)| (65..100).contains(&percent)));
+    fn levels_never_change_the_resolution() {
+        assert!(LEVELS.iter().all(|&(_, percent)| percent == 100));
     }
 
     /// Quality only drops while the screen is actually moving: a slow link alone must not
@@ -1417,16 +1392,14 @@ mod tests {
         assert!(dropped.is_some_and(|level| level > 0), "{dropped:?}");
     }
 
-    /// The moment the screen goes still at a shrunken size, it snaps straight back to a
-    /// full-resolution step, so text is readable again at once.
+    /// With headroom on the link, quality climbs back towards the top step by step.
     #[test]
-    fn pace_snaps_to_full_resolution_when_still() {
+    fn pace_recovers_quality_with_headroom() {
         let mut pace = Pace::new();
-        pace.level = LEVELS.len() - 1;
+        pace.level = 3;
+        pace.frame_bytes = 10_000.0;
         ready(&mut pace);
-        let snapped = pace.decide(link(0.0, 0), false);
-        assert_eq!(snapped, Some(full_res_floor()));
-        assert_eq!(LEVELS[pace.level].1, 100);
+        assert_eq!(pace.decide(link(1_000_000.0, 0), false), Some(2));
     }
 
     /// Far behind, the pace falls fast but never past the last step.

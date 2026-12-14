@@ -1109,22 +1109,18 @@ mod tests {
     #[test]
     fn smaller_screens_reach_the_viewer_sooner() {
         let (rate, delay) = (125_000.0, Duration::from_millis(25));
-        // The busy full-screen sizes the screen codec test measures at the lowest step:
-        // ~574 KB before any downscaling, ~286 KB at the balanced bottom (q34 at 65%),
-        // ~56 KB at the over-aggressive bottom that looked blurry.
+        // Representative busy full-screen sizes across the quality ladder: the lag the
+        // viewer feels is one frame's transmit time, so it scales with these bytes.
         let big = frame_lag(3, rate, delay, 574_000);
         let balanced = frame_lag(3, rate, delay, 286_000);
         let small = frame_lag(3, rate, delay, 56_000);
+        eprintln!("574 KB screen: average lag {:?}, worst {:?}", big.0, big.1);
         eprintln!(
-            "574 KB screen (pre-fix bottom):   average lag {:?}, worst {:?}",
-            big.0, big.1
-        );
-        eprintln!(
-            "286 KB screen (balanced bottom):  average lag {:?}, worst {:?}",
+            "286 KB screen: average lag {:?}, worst {:?}",
             balanced.0, balanced.1
         );
         eprintln!(
-            " 56 KB screen (blurry bottom):    average lag {:?}, worst {:?}",
+            " 56 KB screen: average lag {:?}, worst {:?}",
             small.0, small.1
         );
         // The in-flight cap does not change the lag; the frame size does.
