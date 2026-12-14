@@ -619,7 +619,7 @@ unsafe fn build(
     SendMessageW(remote_id as HWND, CB_LIMITTEXT, 15, 0);
     SendMessageW(remote_pw as HWND, EM_SETLIMITTEXT, 32, 0);
     SendMessageW(set_pw as HWND, EM_SETLIMITTEXT, 32, 0);
-    let cue = wide("New password (8-24 letters/digits)");
+    let cue = wide("New password (6-64 characters, anything)");
     SendMessageW(set_pw as HWND, EM_SETCUEBANNER, 0, cue.as_ptr() as isize);
     set_text(hub, &shared.snapshot().hub);
     for id in store::recent_peers() {
@@ -890,7 +890,7 @@ unsafe fn on_command(window: HWND, id: usize) {
                 },
                 None => {
                     message(
-                        "The password must be 8 to 24 letters and digits, with no spaces and without 0, 1, O or I. Type a new one and press Set password.",
+                        "The password must be between 6 and 64 characters. You can use any letters, digits or symbols. Type one and press Set password.",
                     );
                 }
             }
@@ -947,7 +947,7 @@ unsafe fn on_command(window: HWND, id: usize) {
             };
             let Some(secret) = password::normalize(&typed_pw) else {
                 return fail(
-                    "Enter the password set on the other computer (8 to 24 letters and digits).",
+                    "Enter the exact password set on the other computer (6 to 64 characters).",
                 );
             };
             if view.hub.is_empty() {
