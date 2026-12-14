@@ -10,8 +10,6 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{PostMessageW, WM_APP},
 };
 
-use crate::store::Hotkey;
-
 /// Posted to the main window whenever something visible changed.
 pub const WM_REFRESH: u32 = WM_APP + 10;
 
@@ -34,8 +32,6 @@ pub struct View {
     pub notice: String,
     /// Start in the tray when Windows starts.
     pub autostart: bool,
-    /// The emergency disconnect key combination.
-    pub hotkey: Hotkey,
     /// Progress or failure of the viewer started from this window.
     pub viewer: String,
     pub viewer_failed: bool,
@@ -48,7 +44,7 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(password: String, hub: String, autostart: bool, hotkey: Hotkey) -> Self {
+    pub fn new(password: String, hub: String, autostart: bool) -> Self {
         Self {
             inner: Mutex::new(View {
                 link: Link::Connecting,
@@ -57,7 +53,6 @@ impl Shared {
                 hub,
                 notice: String::new(),
                 autostart,
-                hotkey,
                 viewer: String::new(),
                 viewer_failed: false,
                 viewer_running: false,

@@ -88,126 +88,29 @@ pub fn save_hub(address: &str) -> Result<()> {
     fs::write(dir().join("server.txt"), address.trim()).context("cannot save the server address")
 }
 
-fn setting_path() -> PathBuf {
-    dir().join("settings.txt")
-}
-
-fn setting(name: &str) -> Option<String> {
-    let text = fs::read_to_string(setting_path()).ok()?;
-    text.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix(&format!("{name}="))
-            .map(str::to_string)
-    })
-}
-
-fn set_setting(name: &str, value: &str) -> Result<()> {
-    let text = fs::read_to_string(setting_path()).unwrap_or_default();
-    let mut lines: Vec<String> = text
-        .lines()
-        .filter(|line| !line.starts_with(&format!("{name}=")))
-        .map(str::to_string)
-        .collect();
-    lines.push(format!("{name}={value}"));
-    fs::create_dir_all(dir()).context("cannot create settings folder")?;
-    fs::write(setting_path(), lines.join("\n")).context("cannot save settings")
-}
-
 /// The global key combination that ends every remote session at once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Hotkey {
-    /// `MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN` bits, as `RegisterHotKey` takes them.
+    /// `MOD_CONTROL | MOD_SHIFT` bits, as `RegisterHotKey` takes them.
     pub modifiers: u32,
     /// Virtual-key code.
     pub key: u32,
 }
 
-const MOD_ALT: u32 = 1;
 const MOD_CONTROL: u32 = 2;
 const MOD_SHIFT: u32 = 4;
-const MOD_WIN: u32 = 8;
 
 impl Hotkey {
-    /// Ctrl+Shift+F12, unless changed.
+    /// The one shortcut: Ctrl+Shift+F12 (0x7B is VK_F12).
     pub const DEFAULT: Hotkey = Hotkey {
         modifiers: MOD_CONTROL | MOD_SHIFT,
         key: 0x7B,
     };
-
-    /// A combination is only accepted with at least one modifier and a real key, so a
-    /// plain letter can never end a session by accident.
-    pub fn is_usable(self) -> bool {
-        self.modifiers & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN) != 0 && self.key != 0
-    }
-
-    /// How the combination is shown, e.g. `Ctrl+Shift+F12`.
-    pub fn label(self) -> String {
-        let mut parts = Vec::new();
-        if self.modifiers & MOD_CONTROL != 0 {
-            parts.push("Ctrl".to_string());
-        }
-        if self.modifiers & MOD_ALT != 0 {
-            parts.push("Alt".to_string());
-        }
-        if self.modifiers & MOD_SHIFT != 0 {
-            parts.push("Shift".to_string());
-        }
-        if self.modifiers & MOD_WIN != 0 {
-            parts.push("Win".to_string());
-        }
-        parts.push(key_name(self.key));
-        parts.join("+")
-    }
 }
 
-fn key_name(key: u32) -> String {
-    match key {
-        0x70..=0x87 => format!("F{}", key - 0x6F),
-        0x30..=0x39 | 0x41..=0x5A => char::from(key as u8).to_string(),
-        0x60..=0x69 => format!("Numpad {}", key - 0x60),
-        0x08 => "Backspace".into(),
-        0x09 => "Tab".into(),
-        0x0D => "Enter".into(),
-        0x13 => "Pause".into(),
-        0x1B => "Esc".into(),
-        0x20 => "Space".into(),
-        0x21 => "Page Up".into(),
-        0x22 => "Page Down".into(),
-        0x23 => "End".into(),
-        0x24 => "Home".into(),
-        0x25 => "Left".into(),
-        0x26 => "Up".into(),
-        0x27 => "Right".into(),
-        0x28 => "Down".into(),
-        0x2C => "Print Screen".into(),
-        0x2D => "Insert".into(),
-        0x2E => "Delete".into(),
-        0x91 => "Scroll Lock".into(),
-        other => format!("Key {other:#04X}"),
-    }
-}
-
-/// The emergency disconnect hotkey, as last saved.
+/// The emergency disconnect hotkey. Fixed at Ctrl+Shift+F12: one shortcut, nothing to set.
 pub fn hotkey() -> Hotkey {
-    setting("hotkey")
-        .and_then(|text| {
-            let (modifiers, key) = text.split_once(':')?;
-            Some(Hotkey {
-                modifiers: modifiers.parse().ok()?,
-                key: key.parse().ok()?,
-            })
-        })
-        .filter(|hotkey| hotkey.is_usable())
-        .unwrap_or(Hotkey::DEFAULT)
-}
-
-/// Save a new emergency disconnect hotkey.
-pub fn set_hotkey(hotkey: Hotkey) -> Result<()> {
-    anyhow::ensure!(
-        hotkey.is_usable(),
-        "the hotkey needs a key plus Ctrl, Alt, Shift or Win"
-    );
-    set_setting("hotkey", &format!("{}:{}", hotkey.modifiers, hotkey.key))
+    Hotkey::DEFAULT
 }
 
 /// A viewer the person at this computer has approved once. It may connect again, with the
@@ -570,32 +473,6 @@ mod tests {
         assert!(!is_trusted(&a));
 
         save_trusted(&previous).unwrap();
-    }
-
-    /// The hotkey is saved and read back; an unusable one (no modifier) falls back to the
-    /// default instead of making a bare key end sessions.
-    #[test]
-    fn hotkey_round_trips_and_rejects_bare_keys() {
-        scratch();
-        let previous = hotkey();
-
-        let chosen = Hotkey {
-            modifiers: MOD_CONTROL | MOD_ALT,
-            key: 0x44,
-        };
-        set_hotkey(chosen).unwrap();
-        assert_eq!(hotkey(), chosen);
-        assert_eq!(chosen.label(), "Ctrl+Alt+D");
-        assert_eq!(Hotkey::DEFAULT.label(), "Ctrl+Shift+F12");
-        assert!(set_hotkey(Hotkey {
-            modifiers: 0,
-            key: 0x44
-        })
-        .is_err());
-        set_setting("hotkey", "0:68").unwrap();
-        assert_eq!(hotkey(), Hotkey::DEFAULT);
-
-        set_hotkey(previous).unwrap();
     }
 
     /// Noting a peer again moves it to the front instead of duplicating it, and the

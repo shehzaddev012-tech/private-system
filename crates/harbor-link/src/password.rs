@@ -1,20 +1,20 @@
-//! Access passwords: generated on first run or chosen by the owner, and stretched into the
-//! Noise pre-shared key.
+//! Access passwords: a random one on first run, or anything the owner chooses. The exact
+//! text is stretched into the Noise pre-shared key.
 
 use anyhow::{anyhow, Result};
 use argon2::{Algorithm, Argon2, Params, Version};
 use harbor_crypto::random;
 use zeroize::Zeroizing;
 
-/// No 0/O/1/I so a password read aloud or retyped is not misread.
+/// No 0/O/1/I in the generated one, so a password read aloud is not misread.
 const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-/// Characters in a generated password: 12 x 5 bits = 60 bits.
-pub const LENGTH: usize = 12;
-/// A chosen password may be this short or this long.
-pub const MIN_LENGTH: usize = 8;
-pub const MAX_LENGTH: usize = 24;
+/// Characters in the generated password.
+pub const LENGTH: usize = 10;
+/// A chosen password must be at least this long, and at most this long.
+pub const MIN_LENGTH: usize = 6;
+pub const MAX_LENGTH: usize = 64;
 
-/// A fresh random password, as 12 uppercase characters.
+/// A fresh random password for first run.
 pub fn generate() -> String {
     let bytes = random::bytes::<LENGTH>();
     bytes
@@ -23,27 +23,19 @@ pub fn generate() -> String {
         .collect()
 }
 
-/// `ABCD-EFGH-JKLM` for showing to a person.
+/// Shown to a person: exactly the password, so what they set is what they see and share.
 pub fn display(password: &str) -> String {
-    password
-        .as_bytes()
-        .chunks(4)
-        .map(|c| String::from_utf8_lossy(c).into_owned())
-        .collect::<Vec<_>>()
-        .join("-")
+    password.to_string()
 }
 
-/// Uppercase with everything but letters and digits (dashes, spaces) removed. `None` if it
-/// cannot be a password: too short, too long, or using 0, 1, O or I.
+/// Accept a password exactly as typed, only trimming spaces at the ends. Case and symbols
+/// are kept, so "Zrx9@kp2" stays "Zrx9@kp2". `None` if it is too short or too long.
 pub fn normalize(typed: &str) -> Option<String> {
-    let clean: String = typed
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    ((MIN_LENGTH..=MAX_LENGTH).contains(&clean.len())
-        && clean.bytes().all(|b| ALPHABET.contains(&b)))
-    .then_some(clean)
+    let clean = typed.trim();
+    let len = clean.chars().count();
+    (MIN_LENGTH..=MAX_LENGTH)
+        .contains(&len)
+        .then(|| clean.to_string())
 }
 
 /// Memory-hard stretch of `password`, bound to the host `id`. Takes about 100 ms, which
@@ -64,48 +56,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generated_passwords_normalize_and_differ() {
+    fn generated_passwords_are_accepted_and_differ() {
         let a = generate();
-        assert_eq!(normalize(&display(&a)).as_deref(), Some(a.as_str()));
-        assert_eq!(
-            normalize(&display(&a).to_lowercase()).as_deref(),
-            Some(a.as_str())
-        );
+        assert_eq!(a.chars().count(), LENGTH);
+        assert_eq!(normalize(&a).as_deref(), Some(a.as_str()));
         assert_ne!(a, generate());
-        assert_eq!(display("ABCDEFGHJKLM"), "ABCD-EFGH-JKLM");
     }
 
     #[test]
-    fn bad_passwords_are_rejected() {
-        for typed in [
-            "",
-            "ABC",
-            "ABCDEFG",
-            "ABCDEFGHJKL0",
-            "ABCDEFGHJKLMNPQRSTUVWXYZ2",
-            "ABCD EFG!",
-        ] {
-            assert_eq!(normalize(typed), None, "{typed}");
-        }
+    fn too_short_or_too_long_is_rejected() {
+        assert_eq!(normalize(""), None);
+        assert_eq!(normalize("abc"), None);
+        assert_eq!(normalize(&"x".repeat(MAX_LENGTH + 1)), None);
     }
 
-    /// A chosen password keeps working typed in any case, with spaces or dashes, from 8
-    /// to 24 characters.
+    /// Any password is kept exactly as typed (case and symbols), only trimmed at the ends.
     #[test]
-    fn chosen_passwords_normalize() {
-        assert_eq!(normalize("my secret 99").as_deref(), Some("MYSECRET99"));
-        assert_eq!(normalize("abcdefgh").as_deref(), Some("ABCDEFGH"));
-        assert_eq!(
-            normalize("abcdefghjklmnpqrstuvwxyz").as_deref(),
-            Some("ABCDEFGHJKLMNPQRSTUVWXYZ")
-        );
+    fn password_is_kept_exactly() {
+        assert_eq!(normalize("Zrx9@kp2").as_deref(), Some("Zrx9@kp2"));
+        assert_eq!(normalize("  my pass 1! ").as_deref(), Some("my pass 1!"));
+        assert_eq!(normalize("MixedCASE99").as_deref(), Some("MixedCASE99"));
+        assert_eq!(display("Zrx9@kp2"), "Zrx9@kp2");
     }
 
     #[test]
     fn key_depends_on_password_and_id() {
-        let base = psk(123_456_789, "ABCDEFGHJKLM").unwrap();
-        assert_eq!(*base, *psk(123_456_789, "ABCDEFGHJKLM").unwrap());
-        assert_ne!(*base, *psk(123_456_789, "ABCDEFGHJKLN").unwrap());
-        assert_ne!(*base, *psk(123_456_780, "ABCDEFGHJKLM").unwrap());
+        let base = psk(123_456_789, "Zrx9@kp2").unwrap();
+        assert_eq!(*base, *psk(123_456_789, "Zrx9@kp2").unwrap());
+        // Case matters now: a different case is a different key.
+        assert_ne!(*base, *psk(123_456_789, "zrx9@kp2").unwrap());
+        assert_ne!(*base, *psk(123_456_780, "Zrx9@kp2").unwrap());
     }
 }

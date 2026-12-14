@@ -1,5 +1,5 @@
 //! The main window: your ID and password, the viewers you have approved, the emergency
-//! hotkey, a box to connect to someone else, and a tray icon so the computer stays reachable
+//! a box to connect to someone else, and a tray icon so the computer stays reachable
 //! after the window is closed.
 
 use std::{
@@ -39,7 +39,7 @@ use windows_sys::Win32::{
 use crate::{
     host,
     state::{Link, Shared, View, WM_REFRESH},
-    store::{self, Hotkey},
+    store,
 };
 
 const ID_COPY_ID: usize = 101;
@@ -47,8 +47,6 @@ const ID_COPY_PW: usize = 102;
 const ID_SHOW_HOST_PW: usize = 103;
 const ID_SET_PW: usize = 104;
 const ID_SET_PW_EDIT: usize = 105;
-const ID_HOTKEY: usize = 107;
-const ID_SAVE_HOTKEY: usize = 108;
 const ID_TRUSTED_LIST: usize = 109;
 const ID_FORGET_VIEWER: usize = 113;
 const ID_REMOTE_ID: usize = 110;
@@ -83,17 +81,6 @@ const ES_PASSWORD: u32 = 0x20;
 const SS_CENTERIMAGE: u32 = 0x200;
 const WS_TABSTOP_BIT: u32 = 0x1_0000;
 const WS_EX_CLIENTEDGE_BIT: u32 = 0x200;
-/// The common-controls hotkey box (`msctls_hotkey32`): type a combination, read it back.
-const HKM_SETHOTKEY: u32 = 0x0401;
-const HKM_GETHOTKEY: u32 = 0x0402;
-/// `HOTKEYF_*` modifier bits in the hotkey box's high byte.
-const HOTKEYF_SHIFT: u32 = 1;
-const HOTKEYF_CONTROL: u32 = 2;
-const HOTKEYF_ALT: u32 = 4;
-/// `MOD_*` bits as `RegisterHotKey` takes them.
-const MOD_ALT_BIT: u32 = 1;
-const MOD_CONTROL_BIT: u32 = 2;
-const MOD_SHIFT_BIT: u32 = 4;
 const LB_ADDSTRING: u32 = 0x180;
 const LB_RESETCONTENT: u32 = 0x184;
 const LB_GETCURSEL: u32 = 0x188;
@@ -127,7 +114,7 @@ enum ButtonKind {
 fn button_kind(id: usize) -> Option<ButtonKind> {
     match id {
         ID_CONNECT => Some(ButtonKind::Primary),
-        ID_COPY_ID | ID_COPY_PW | ID_SET_PW | ID_SAVE_HUB | ID_SAVE_HOTKEY | ID_FORGET_VIEWER => {
+        ID_COPY_ID | ID_COPY_PW | ID_SET_PW | ID_SAVE_HUB | ID_FORGET_VIEWER => {
             Some(ButtonKind::Secondary)
         }
         _ => None,
@@ -149,8 +136,6 @@ struct Ui {
     remember_peer: isize,
     hub: isize,
     autostart: isize,
-    hotkey: isize,
-    hotkey_note: isize,
     trusted: isize,
     forget_viewer: isize,
     labels: Vec<isize>,
@@ -207,12 +192,7 @@ pub fn run() -> i32 {
         // The program may have been moved or renamed since: keep the startup entry current.
         let _ = store::set_autostart(true);
     }
-    let shared = Arc::new(Shared::new(
-        password,
-        store::hub(),
-        autostart,
-        store::hotkey(),
-    ));
+    let shared = Arc::new(Shared::new(password, store::hub(), autostart));
 
     // SAFETY: standard window creation on this thread; every string outlives its call.
     unsafe {
@@ -279,10 +259,9 @@ pub fn run() -> i32 {
         host::start(shared.clone());
         if !host::apply_hotkey() {
             shared.update(|v| {
-                v.notice = format!(
-                    "The emergency hotkey {} could not be registered (another program may use it). Choose a different one below.",
-                    v.hotkey.label()
-                );
+                v.notice =
+                    "The emergency hotkey Ctrl+Shift+F12 is in use by another program, so it may not work here. Close that program if you need it."
+                        .into();
             });
         }
 
@@ -516,40 +495,20 @@ unsafe fn build(
     );
     labels.push(m.make(
         "STATIC",
-        "Emergency disconnect hotkey (press the keys, then Save)",
+        "Emergency disconnect: press Ctrl + Shift + F12 any time to end every remote session at once.",
         0,
         0,
         0,
-        (28, 324, 346, 16),
+        (28, 324, 346, 36),
         small,
     ));
-    let hotkey = m.make(
-        "msctls_hotkey32",
-        "",
-        tab,
-        WS_EX_CLIENTEDGE_BIT,
-        ID_HOTKEY,
-        (28, 344, 150, 26),
-        normal,
-    );
-    m.make(
-        "BUTTON",
-        "Save",
-        tab | BS_OWNERDRAW,
-        0,
-        ID_SAVE_HOTKEY,
-        (190, 343, 90, 28),
-        normal,
-    );
-    let hotkey_note = m.make("STATIC", "", 0, 0, 0, (28, 376, 346, 16), small);
-    labels.push(hotkey_note);
     labels.push(m.make(
         "STATIC",
         "Approved viewers (connect again without asking you)",
         0,
         0,
         0,
-        (28, 404, 346, 16),
+        (28, 372, 346, 16),
         small,
     ));
     let trusted = m.make(
@@ -558,7 +517,7 @@ unsafe fn build(
         LBS_NOTIFY_BIT | LBS_NOINTEGRALHEIGHT_BIT | WS_VSCROLL | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_TRUSTED_LIST,
-        (28, 424, 240, 74),
+        (28, 392, 240, 78),
         small,
     );
     let forget_viewer = m.make(
@@ -567,7 +526,7 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_FORGET_VIEWER,
-        (284, 424, 90, 28),
+        (284, 392, 90, 28),
         normal,
     );
 
@@ -663,7 +622,6 @@ unsafe fn build(
     let cue = wide("New password (8-24 letters/digits)");
     SendMessageW(set_pw as HWND, EM_SETCUEBANNER, 0, cue.as_ptr() as isize);
     set_text(hub, &shared.snapshot().hub);
-    set_hotkey_box(hotkey, shared.snapshot().hotkey);
     for id in store::recent_peers() {
         let text = wide(&id);
         SendMessageW(remote_id as HWND, CB_ADDSTRING, 0, text.as_ptr() as isize);
@@ -693,8 +651,6 @@ unsafe fn build(
         remember_peer,
         hub,
         autostart,
-        hotkey,
-        hotkey_note,
         trusted,
         forget_viewer,
         labels,
@@ -704,57 +660,6 @@ unsafe fn build(
 
 /// Whether the host password is currently shown in clear (the eye button toggles it).
 static HOST_PW_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The hotkey box stores Shift/Ctrl/Alt in its own bit order; `RegisterHotKey` uses another.
-fn hotkey_from_box(packed: u32) -> Hotkey {
-    let flags = (packed >> 8) & 0xFF;
-    let mut modifiers = 0;
-    if flags & HOTKEYF_CONTROL != 0 {
-        modifiers |= MOD_CONTROL_BIT;
-    }
-    if flags & HOTKEYF_ALT != 0 {
-        modifiers |= MOD_ALT_BIT;
-    }
-    if flags & HOTKEYF_SHIFT != 0 {
-        modifiers |= MOD_SHIFT_BIT;
-    }
-    Hotkey {
-        modifiers,
-        key: packed & 0xFF,
-    }
-}
-
-fn hotkey_to_box(hotkey: Hotkey) -> u32 {
-    let mut flags = 0;
-    if hotkey.modifiers & MOD_CONTROL_BIT != 0 {
-        flags |= HOTKEYF_CONTROL;
-    }
-    if hotkey.modifiers & MOD_ALT_BIT != 0 {
-        flags |= HOTKEYF_ALT;
-    }
-    if hotkey.modifiers & MOD_SHIFT_BIT != 0 {
-        flags |= HOTKEYF_SHIFT;
-    }
-    (flags << 8) | (hotkey.key & 0xFF)
-}
-
-fn set_hotkey_box(control: isize, hotkey: Hotkey) {
-    // SAFETY: a live child window.
-    unsafe {
-        SendMessageW(
-            control as HWND,
-            HKM_SETHOTKEY,
-            hotkey_to_box(hotkey) as WPARAM,
-            0,
-        )
-    };
-}
-
-fn hotkey_box_value(control: isize) -> Hotkey {
-    // SAFETY: a live child window.
-    let packed = unsafe { SendMessageW(control as HWND, HKM_GETHOTKEY, 0, 0) } as u32;
-    hotkey_from_box(packed)
-}
 
 /// Refill the approved-viewers list, keeping the selection where possible.
 fn fill_trusted(control: isize) {
@@ -821,10 +726,6 @@ fn refresh() {
         },
     );
     set_text(ui.show_host_pw, if shown { EYE_OFF } else { EYE });
-    set_text(
-        ui.hotkey_note,
-        &format!("Now: {}. Ends every session at once.", view.hotkey.label()),
-    );
     fill_trusted(ui.trusted);
     set_text(ui.status, &status_text(&view));
     set_text(ui.viewer_status, &view.viewer);
@@ -991,30 +892,6 @@ unsafe fn on_command(window: HWND, id: usize) {
                     message(
                         "The password must be 8 to 24 letters and digits, with no spaces and without 0, 1, O or I. Type a new one and press Set password.",
                     );
-                }
-            }
-        }
-        ID_SAVE_HOTKEY => {
-            let chosen = hotkey_box_value(ui.hotkey);
-            match store::set_hotkey(chosen) {
-                Ok(()) => {
-                    let registered = host::apply_hotkey();
-                    ui.shared.update(|v| v.hotkey = chosen);
-                    if registered {
-                        info(
-                            window,
-                            &format!("Emergency disconnect hotkey is now {}.", chosen.label()),
-                        );
-                    } else {
-                        message(&format!(
-                            "{} is used by another program and could not be set. Press a different combination and Save again.",
-                            chosen.label()
-                        ));
-                    }
-                }
-                Err(error) => {
-                    set_hotkey_box(ui.hotkey, view.hotkey);
-                    message(&format!("{error:#}"));
                 }
             }
         }
