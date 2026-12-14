@@ -29,6 +29,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{
+        Controls::{DRAWITEMSTRUCT, ODS_SELECTED},
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
             GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_MENU, VK_RETURN,
@@ -67,17 +68,21 @@ static NOTICE: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
 const NOTICE_FOR: Duration = Duration::from_secs(20);
 static SOUND_ON: AtomicBool = AtomicBool::new(true);
 /// The microphone, once started, and the echo-canceller half it needs.
-static MIC: Mutex<Option<helm_audio::MicCapture>> = Mutex::new(None);
-static ECHO: Mutex<Option<helm_audio::EchoCapture>> = Mutex::new(None);
-const ID_MIC: usize = 202;
 const ID_FULLSCREEN: usize = 204;
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static TOOLBAR_SHOWN: AtomicBool = AtomicBool::new(true);
 static FULL_BUTTON: AtomicIsize = AtomicIsize::new(0);
 /// Whether full screen was considered for the first picture yet.
 static FIRST_PICTURE: AtomicBool = AtomicBool::new(true);
-/// (sound button, mic button, status text) child windows.
-static TOOLBAR: OnceLock<(isize, isize, isize)> = OnceLock::new();
+/// (sound button, status text) child windows of the control strip.
+static TOOLBAR: OnceLock<(isize, isize)> = OnceLock::new();
+/// A clean dark control strip, so the viewer looks like one piece of software.
+const TB_BG: u32 = 0x0023_1E1B;
+const TB_BORDER: u32 = 0x0048_3F3A;
+const TB_TEXT: u32 = 0x00FF_FFFF;
+const TB_MUTED: u32 = 0x00B2_AAA6;
+const TB_ACCENT: u32 = 0x00ED_6F2F;
+static TB_BRUSH: OnceLock<isize> = OnceLock::new();
 const WM_STATUS: u32 = WM_APP + 3;
 const WM_CURSOR_MOVED: u32 = WM_APP + 4;
 const WM_MONITORS: u32 = WM_APP + 5;
@@ -223,13 +228,8 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
         }
     });
 
-    // The other computer's sound on our speakers. The echo canceller listens to what
-    // we play so the microphone does not send it back into the meeting.
-    let (render, capture) = helm_audio::echo_link();
-    if let Ok(mut echo) = ECHO.lock() {
-        *echo = Some(capture);
-    }
-    let speakers = match helm_audio::Player::start(Default::default(), Some(render)) {
+    // Play the other computer's sound on our speakers.
+    let speakers = match helm_audio::Player::start(Default::default(), None) {
         Ok(player) => Some(player),
         Err(error) => {
             set_status(format!("No sound: {error:#}"));
@@ -473,8 +473,8 @@ fn show_toolbar(show: bool) {
     if TOOLBAR_SHOWN.swap(show, Ordering::Relaxed) == show {
         return;
     }
-    if let Some((a, b, c)) = TOOLBAR.get() {
-        for control in [*a, *b, *c, FULL_BUTTON.load(Ordering::Relaxed)] {
+    if let Some((sound, status)) = TOOLBAR.get() {
+        for control in [*sound, *status, FULL_BUTTON.load(Ordering::Relaxed)] {
             // SAFETY: child windows of the viewer.
             unsafe { ShowWindow(control as HWND, if show { SW_SHOW } else { SW_HIDE }) };
         }
@@ -621,7 +621,7 @@ unsafe fn paint(window: HWND) {
     FillRect(
         dc,
         &rect(0, 0, client.right, bar),
-        GetSysColorBrush(COLOR_BTNFACE),
+        *TB_BRUSH.get_or_init(|| CreateSolidBrush(TB_BG) as isize) as HBRUSH,
     );
     for border in [
         rect(0, bar, client.right, top),
@@ -686,40 +686,6 @@ unsafe fn paint(window: HWND) {
     EndPaint(window, &paint);
 }
 
-/// Turn the microphone on or off; returns whether it is now on.
-fn toggle_mic() -> bool {
-    let Ok(mut mic) = MIC.lock() else {
-        return false;
-    };
-    if let Some(capture) = mic.as_ref() {
-        let on = capture.is_muted();
-        capture.set_muted(!on);
-        return on;
-    }
-    let echo = ECHO.lock().ok().and_then(|mut e| e.take());
-    let config = helm_audio::MicConfig {
-        bitrate: 32_000,
-        // Even, strong level whatever the microphone; the meeting app sees a normal mic.
-        processing: helm_audio::VoiceProcessing {
-            auto_gain: true,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    match helm_audio::MicCapture::start(config, echo, |packet| {
-        send_message(ViewerMessage::Mic(packet));
-    }) {
-        Ok(capture) => {
-            *mic = Some(capture);
-            true
-        }
-        Err(error) => {
-            set_status(format!("Microphone unavailable: {error:#}"));
-            false
-        }
-    }
-}
-
 /// Shown the same way a `Notice` from the host would be: merged into the status line
 /// for a while.
 fn show_file_status(text: String) {
@@ -727,7 +693,7 @@ fn show_file_status(text: String) {
         *notice = Some((text.clone(), std::time::Instant::now()));
     }
     set_status(text);
-    if let Some((_, _, status)) = TOOLBAR.get() {
+    if let Some((_, status)) = TOOLBAR.get() {
         // SAFETY: a child window of the viewer, posted to from any thread.
         unsafe { PostMessageW(*status as HWND, WM_STATUS, 0, 0) };
     }
@@ -844,17 +810,18 @@ unsafe fn create_toolbar(window: HWND) {
         0,
         face.as_ptr(),
     );
-    let make = |class: &str, text: &str, style: u32, id: usize, x: i32, w: i32| {
-        let (class, text) = (wide(class), wide(text));
+    let button = |text: &str, id: usize, x: i32, w: i32| {
+        let (class, text) = (wide("BUTTON"), wide(text));
+        // BS_OWNERDRAW (0x0B): drawn flat and dark in WM_DRAWITEM, not the beveled default.
         let control = CreateWindowExW(
             0,
             class.as_ptr(),
             text.as_ptr(),
-            WS_CHILD | WS_VISIBLE | style,
+            WS_CHILD | WS_VISIBLE | 0x0000_000B,
             s(x),
-            s(5),
+            s(6),
             s(w),
-            s(24),
+            s(22),
             window,
             id as _,
             instance,
@@ -863,16 +830,85 @@ unsafe fn create_toolbar(window: HWND) {
         SendMessageW(control, WM_SETFONT, font as WPARAM, 1);
         control as isize
     };
-    let sound = make("BUTTON", "Sound: On", 0, ID_SOUND, 8, 100);
-    let mic = make("BUTTON", "Mic: Off", 0, ID_MIC, 114, 100);
-    let full = make("BUTTON", "Full screen", 0, ID_FULLSCREEN, 220, 110);
+    let sound = button("Sound on", ID_SOUND, 10, 92);
+    let full = button("Full screen", ID_FULLSCREEN, 110, 100);
     FULL_BUTTON.store(full, Ordering::Relaxed);
     // Hidden until the host says there is more than one monitor to choose from.
-    let monitor = make("BUTTON", "Monitor: All", 0, ID_MONITOR, 336, 110);
+    let monitor = button("All monitors", ID_MONITOR, 218, 104);
     MONITOR_BUTTON.store(monitor, Ordering::Relaxed);
     ShowWindow(monitor as HWND, SW_HIDE);
-    let status = make("STATIC", "Connecting...", 0x200, 0, 452, 764);
-    let _ = TOOLBAR.set((sound, mic, status));
+    // Status text: right-aligned and muted, repositioned to the window edge on resize.
+    let (class, text) = (wide("STATIC"), wide("Connecting..."));
+    let status = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        text.as_ptr(),
+        WS_CHILD | WS_VISIBLE | 0x0000_0200 | 0x0000_0002, // SS_CENTERIMAGE | SS_RIGHT
+        s(332),
+        s(5),
+        s(640),
+        s(24),
+        window,
+        ptr::null_mut(),
+        instance,
+        ptr::null(),
+    ) as isize;
+    let _ = TOOLBAR.set((sound, status));
+    reposition_status(window);
+}
+
+/// Keep the status text stretched to the right edge, after the buttons.
+unsafe fn reposition_status(window: HWND) {
+    let Some((_, status)) = TOOLBAR.get() else {
+        return;
+    };
+    let s = |v: i32| v * GetDpiForWindow(window).max(96) as i32 / 96;
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(window, &mut client);
+    let left = s(330);
+    let width = (client.right - left - s(12)).max(s(80));
+    MoveWindow(*status as HWND, left, s(5), width, s(24), 1);
+}
+
+/// Paints one flat, dark toolbar button, so the strip reads as one clean control.
+///
+/// # Safety
+/// `dis` must point at a valid `DRAWITEMSTRUCT` for an owner-drawn button on the strip.
+unsafe fn draw_tool_button(dis: &DRAWITEMSTRUCT) {
+    let hdc = dis.hDC;
+    let rect = dis.rcItem;
+    let pressed = dis.itemState & ODS_SELECTED != 0;
+    let is_sound = dis.CtlID as usize == ID_SOUND;
+    let sound_on = SOUND_ON.load(Ordering::Relaxed);
+    // The active Sound button glows with the accent so its state is obvious.
+    let (fill, border) = if pressed {
+        (TB_ACCENT, TB_ACCENT)
+    } else if is_sound && sound_on {
+        (0x0033_2A20, TB_ACCENT)
+    } else {
+        (TB_BG, TB_BORDER)
+    };
+    let brush = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let old_brush = SelectObject(hdc, brush as _);
+    let old_pen = SelectObject(hdc, pen as _);
+    RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, 8, 8);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    DeleteObject(brush as _);
+    DeleteObject(pen as _);
+    SetBkMode(hdc, 1); // TRANSPARENT
+    SetTextColor(hdc, TB_TEXT);
+    let mut text = [0u16; 64];
+    let len = GetWindowTextW(dis.hwndItem, text.as_mut_ptr(), text.len() as i32);
+    let mut r = rect;
+    DrawTextW(
+        hdc,
+        text.as_ptr(),
+        len,
+        &mut r,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
 }
 
 unsafe extern "system" fn window_proc(
@@ -895,28 +931,32 @@ unsafe extern "system" fn window_proc(
             return 1;
         }
         WM_CREATE => create_toolbar(window),
+        WM_DRAWITEM => {
+            draw_tool_button(&*(lparam as *const DRAWITEMSTRUCT));
+            return 1;
+        }
+        // The status text sits on the dark strip, not a grey box.
+        WM_CTLCOLORSTATIC => {
+            let hdc = wparam as HDC;
+            SetTextColor(hdc, TB_MUTED);
+            SetBkColor(hdc, TB_BG);
+            SetBkMode(hdc, 1); // TRANSPARENT
+            return *TB_BRUSH.get_or_init(|| CreateSolidBrush(TB_BG) as isize) as LRESULT;
+        }
         WM_COMMAND if wparam & 0xffff == ID_SOUND => {
             let on = !SOUND_ON.load(Ordering::Relaxed);
             SOUND_ON.store(on, Ordering::Relaxed);
             send_message(ViewerMessage::WantSound(on));
-            if let Some((button, ..)) = TOOLBAR.get() {
-                let text = wide(if on { "Sound: On" } else { "Sound: Off" });
+            if let Some((button, _)) = TOOLBAR.get() {
+                let text = wide(if on { "Sound on" } else { "Sound off" });
                 SetWindowTextW(*button as HWND, text.as_ptr());
+                InvalidateRect(*button as HWND, ptr::null(), 1);
             }
             // Keys must keep going to the remote computer, not to the button.
             SetFocus(window);
         }
-        WM_COMMAND if wparam & 0xffff == ID_MIC => {
-            let on = toggle_mic();
-            if let Some((_, button, ..)) = TOOLBAR.get() {
-                let text = wide(if on { "Mic: On" } else { "Mic: Off" });
-                SetWindowTextW(*button as HWND, text.as_ptr());
-            }
-            PostMessageW(window, WM_STATUS, 0, 0);
-            SetFocus(window);
-        }
         WM_STATUS => {
-            if let (Some((_, _, status)), Ok(text)) = (TOOLBAR.get(), STATUS.lock()) {
+            if let (Some((_, status)), Ok(text)) = (TOOLBAR.get(), STATUS.lock()) {
                 let text = wide(&text);
                 SetWindowTextW(*status as HWND, text.as_ptr());
             }
@@ -983,6 +1023,9 @@ unsafe extern "system" fn window_proc(
                         toggle_fullscreen(window);
                     }
                 }
+            }
+            if message == WM_SIZE {
+                reposition_status(window);
             }
             InvalidateRect(window, ptr::null(), 0);
         }
