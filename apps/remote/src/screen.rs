@@ -523,6 +523,15 @@ mod tests {
         let top = bytes(85, 100);
         let mid = bytes(50, 100);
         let bottom = bytes(28, 100);
+        // One sharpening burst: 48 tiles at quality 95, the old unbudgeted maximum.
+        let tiles: Vec<_> = changed_tiles(None, &full).into_iter().take(48).collect();
+        let burst = encode_tiles(&full, &tiles, 95)
+            .unwrap()
+            .map_or(0, |v| v.len());
+        eprintln!(
+            "busy 1080p screen, sharpen burst (48 tiles q95): {} KB",
+            burst / 1024
+        );
         eprintln!(
             "busy 1080p screen, top step    (q85, 100%): {} KB",
             top / 1024

@@ -591,6 +591,13 @@ const SHARP_QUALITY: u8 = 95;
 const SETTLE: Duration = Duration::from_millis(250);
 /// Tiles resent per update, so sharpening never crowds out real changes.
 const SHARPEN_PER_FRAME: usize = 48;
+/// Rough size of one sharp (quality 95) tile, for budgeting a sharpening burst.
+const SHARP_TILE_BYTES: f64 = 16_000.0;
+/// At most this much link time is spent on one sharpening burst. The next real change
+/// has to wait for it, so on a slow link it must stay small: a 48-tile burst at full
+/// quality is several hundred KB, which on a slow connection blocked the viewer's
+/// clicks and typing from showing for minutes.
+const SHARPEN_BUDGET_SECONDS: f64 = 0.25;
 
 /// Chooses the quality step from what the link can carry.
 struct Pace {
@@ -745,11 +752,19 @@ fn capture_loop(
             // Nothing moved: while the link is idle, resend blurry parts sharply.
             let idle = stats.queued_bulk == 0
                 && (stats.bandwidth <= 0.0 || stats.in_flight as f64 / stats.bandwidth < 0.05);
+            // Only as many sharp tiles as the link carries in a quarter second, so the
+            // next real change never waits long behind a sharpening burst.
+            let budget = if stats.bandwidth > 0.0 {
+                ((stats.bandwidth * SHARPEN_BUDGET_SECONDS / SHARP_TILE_BYTES) as usize)
+                    .clamp(1, SHARPEN_PER_FRAME)
+            } else {
+                4
+            };
             let blurry: Vec<(usize, usize)> = sharpness
                 .iter()
                 .filter(|(_, (q, at))| *q < SHARP_QUALITY && at.elapsed() > SETTLE)
                 .map(|(tile, _)| *tile)
-                .take(SHARPEN_PER_FRAME)
+                .take(budget)
                 .collect();
             if idle && !blurry.is_empty() && quality < SHARP_QUALITY {
                 for tile in &blurry {
@@ -772,10 +787,10 @@ fn capture_loop(
         };
         if let Some(frame) = frame {
             // While the screen is moving, never put a picture on the wire that would take
-            // long to arrive: if this one would, drop a quality step and send the current
-            // screen smaller instead, so a single big change (opening a window, a page
-            // load) is not seconds late. A still screen is exempt: its one repaint can
-            // take its time, since nothing newer is waiting behind it.
+            // long to arrive: if this one would, drop a quality step and re-encode the
+            // same changed area smaller instead. `previous` is kept on purpose, so only
+            // what changed is resent; forcing a whole-screen repaint here turned every
+            // small change on a slow link into a full-screen frame that took minutes.
             if moving
                 && stats.bandwidth > 0.0
                 && frame.len() as f64 / stats.bandwidth > 0.8
@@ -783,7 +798,6 @@ fn capture_loop(
             {
                 pace.level += 1;
                 pace.changed = Instant::now();
-                previous = None;
                 continue;
             }
             if post(sender, HostMessage::Frame(frame)).is_err() {
