@@ -47,7 +47,6 @@ const ID_COPY_PW: usize = 102;
 const ID_SHOW_HOST_PW: usize = 103;
 const ID_SET_PW: usize = 104;
 const ID_SET_PW_EDIT: usize = 105;
-const ID_CURRENT_PW_EDIT: usize = 106;
 const ID_HOTKEY: usize = 107;
 const ID_SAVE_HOTKEY: usize = 108;
 const ID_TRUSTED_LIST: usize = 109;
@@ -101,8 +100,8 @@ const LB_GETCURSEL: u32 = 0x188;
 const LB_SETCURSEL: u32 = 0x186;
 const LBS_NOTIFY_BIT: u32 = 0x1;
 const LBS_NOINTEGRALHEIGHT_BIT: u32 = 0x100;
-const WINDOW_HEIGHT: i32 = 530;
-const CARD_HEIGHT: i32 = 416;
+const WINDOW_HEIGHT: i32 = 566;
+const CARD_HEIGHT: i32 = 476;
 
 const ACCENT: u32 = 0x00ED_6F2F; // RGB(47,111,237) as 0x00BBGGRR: the app's accent blue
 const ACCENT_PRESSED: u32 = 0x00C8_5420; // a darker accent for the pressed state
@@ -140,7 +139,6 @@ struct Ui {
     id_value: isize,
     pw_value: isize,
     show_host_pw: isize,
-    current_pw: isize,
     set_pw: isize,
     status: isize,
     viewer_status: isize,
@@ -313,6 +311,22 @@ fn message(text: &str) {
     }
 }
 
+/// A plain confirmation box, for actions the person should see succeed (like setting the
+/// password). Not shown for remote connections, which stay silent on the host.
+///
+/// # Safety
+/// `window` must be valid.
+unsafe fn info(window: HWND, text: &str) {
+    let text = wide(text);
+    let title = wide("Sky Bridge");
+    MessageBoxW(
+        window,
+        text.as_ptr(),
+        title.as_ptr(),
+        MB_OK | MB_ICONINFORMATION,
+    );
+}
+
 fn s(dpi: i32, value: i32) -> i32 {
     value * dpi / 96
 }
@@ -429,17 +443,17 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_COPY_ID,
-        (280, 52, 94, 32),
+        (284, 54, 90, 32),
         normal,
     );
-    labels.push(m.make("STATIC", "Password", 0, 0, 0, (28, 92, 150, 16), small));
+    labels.push(m.make("STATIC", "Password", 0, 0, 0, (28, 98, 150, 16), small));
     let pw_value = m.make(
         "STATIC",
         "...",
         SS_CENTERIMAGE,
         0,
         0,
-        (28, 110, 196, 30),
+        (28, 116, 186, 30),
         mono,
     );
     // Eye button: show the password, or hide it again.
@@ -450,7 +464,7 @@ unsafe fn build(
         tab,
         0,
         ID_SHOW_HOST_PW,
-        (232, 110, 34, 30),
+        (220, 116, 34, 30),
         icons,
     );
     m.make(
@@ -459,34 +473,26 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_COPY_PW,
-        (280, 109, 94, 32),
+        (284, 115, 90, 32),
         normal,
     );
     labels.push(m.make(
         "STATIC",
-        "Change password (it stays until you change it again)",
+        "Set your own password (it stays until you change it)",
         0,
         0,
         0,
-        (28, 146, 346, 16),
+        (28, 162, 346, 16),
         small,
     ));
-    let current_pw = m.make(
-        "EDIT",
-        "",
-        ES_AUTOHSCROLL | ES_PASSWORD | tab,
-        WS_EX_CLIENTEDGE_BIT,
-        ID_CURRENT_PW_EDIT,
-        (28, 164, 116, 28),
-        normal,
-    );
+    // Not masked: the person is choosing their own password here, so it helps to see it.
     let set_pw = m.make(
         "EDIT",
         "",
-        ES_AUTOHSCROLL | ES_PASSWORD | tab,
+        ES_AUTOHSCROLL | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_SET_PW_EDIT,
-        (150, 164, 118, 28),
+        (28, 182, 210, 28),
         normal,
     );
     m.make(
@@ -495,26 +501,26 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_SET_PW,
-        (280, 164, 94, 28),
+        (248, 182, 126, 28),
         normal,
     );
-    let status = m.make("STATIC", "", 0, 0, 0, (28, 200, 346, 48), small);
+    let status = m.make("STATIC", "", 0, 0, 0, (28, 224, 346, 56), small);
     let autostart = m.make(
         "BUTTON",
         "Start Sky Bridge when Windows starts",
         BS_AUTOCHECKBOX | tab,
         0,
         ID_AUTOSTART,
-        (28, 270, 346, 22),
+        (28, 290, 346, 22),
         normal,
     );
     labels.push(m.make(
         "STATIC",
-        "Emergency disconnect hotkey",
+        "Emergency disconnect hotkey (press the keys, then Save)",
         0,
         0,
         0,
-        (28, 302, 160, 16),
+        (28, 324, 346, 16),
         small,
     ));
     let hotkey = m.make(
@@ -523,7 +529,7 @@ unsafe fn build(
         tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_HOTKEY,
-        (190, 298, 84, 24),
+        (28, 344, 150, 26),
         normal,
     );
     m.make(
@@ -532,10 +538,10 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_SAVE_HOTKEY,
-        (280, 297, 94, 26),
+        (190, 343, 90, 28),
         normal,
     );
-    let hotkey_note = m.make("STATIC", "", 0, 0, 0, (28, 322, 346, 16), small);
+    let hotkey_note = m.make("STATIC", "", 0, 0, 0, (28, 376, 346, 16), small);
     labels.push(hotkey_note);
     labels.push(m.make(
         "STATIC",
@@ -543,7 +549,7 @@ unsafe fn build(
         0,
         0,
         0,
-        (28, 344, 346, 16),
+        (28, 404, 346, 16),
         small,
     ));
     let trusted = m.make(
@@ -552,7 +558,7 @@ unsafe fn build(
         LBS_NOTIFY_BIT | LBS_NOINTEGRALHEIGHT_BIT | WS_VSCROLL | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_TRUSTED_LIST,
-        (28, 362, 240, 70),
+        (28, 424, 240, 74),
         small,
     );
     let forget_viewer = m.make(
@@ -561,7 +567,7 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_FORGET_VIEWER,
-        (280, 362, 94, 28),
+        (284, 424, 90, 28),
         normal,
     );
 
@@ -631,14 +637,14 @@ unsafe fn build(
     ));
 
     // Footer: the server.
-    labels.push(m.make("STATIC", "Server", 0, 0, 0, (12, 496, 52, 18), small));
+    labels.push(m.make("STATIC", "Server", 0, 0, 0, (12, 528, 52, 18), small));
     let hub = m.make(
         "EDIT",
         "",
         ES_AUTOHSCROLL | tab,
         WS_EX_CLIENTEDGE_BIT,
         ID_HUB,
-        (66, 490, 402, 28),
+        (66, 522, 402, 28),
         normal,
     );
     m.make(
@@ -647,22 +653,14 @@ unsafe fn build(
         tab | BS_OWNERDRAW,
         0,
         ID_SAVE_HUB,
-        (476, 489, 90, 30),
+        (476, 521, 90, 30),
         normal,
     );
 
     SendMessageW(remote_id as HWND, CB_LIMITTEXT, 15, 0);
     SendMessageW(remote_pw as HWND, EM_SETLIMITTEXT, 32, 0);
     SendMessageW(set_pw as HWND, EM_SETLIMITTEXT, 32, 0);
-    SendMessageW(current_pw as HWND, EM_SETLIMITTEXT, 32, 0);
-    let cue = wide("Current password");
-    SendMessageW(
-        current_pw as HWND,
-        EM_SETCUEBANNER,
-        0,
-        cue.as_ptr() as isize,
-    );
-    let cue = wide("New (8-24 letters/digits)");
+    let cue = wide("New password (8-24 letters/digits)");
     SendMessageW(set_pw as HWND, EM_SETCUEBANNER, 0, cue.as_ptr() as isize);
     set_text(hub, &shared.snapshot().hub);
     set_hotkey_box(hotkey, shared.snapshot().hotkey);
@@ -674,6 +672,10 @@ unsafe fn build(
         set_text(remote_id, &id);
         set_text(remote_pw, &password);
         set_check(remember_peer, true);
+    } else {
+        // Default to remembering, so an authorized viewer connects again next time by
+        // just clicking Connect, without retyping the ID and password.
+        set_check(remember_peer, true);
     }
 
     Ui {
@@ -681,7 +683,6 @@ unsafe fn build(
         id_value,
         pw_value,
         show_host_pw,
-        current_pw,
         set_pw,
         status,
         viewer_status,
@@ -822,10 +823,7 @@ fn refresh() {
     set_text(ui.show_host_pw, if shown { EYE_OFF } else { EYE });
     set_text(
         ui.hotkey_note,
-        &format!(
-            "Press the keys in the box, then Save. Current: {}. Ends every session at once; this computer stays running.",
-            view.hotkey.label()
-        ),
+        &format!("Now: {}. Ends every session at once.", view.hotkey.label()),
     );
     fill_trusted(ui.trusted);
     set_text(ui.status, &status_text(&view));
@@ -967,57 +965,56 @@ unsafe fn on_command(window: HWND, id: usize) {
             refresh();
         }
         ID_SET_PW => {
-            let (current, typed) = (get_text(ui.current_pw), get_text(ui.set_pw));
-            // Changing the password takes the current one: knowing it is the proof that
-            // whoever is at this window is allowed to.
-            if password::normalize(&current).as_deref() != Some(view.password.as_str()) {
-                ui.shared.update(|v| {
-                    v.notice =
-                        "Type the current password first (use the eye button to see it).".into();
-                });
-                set_text(ui.current_pw, "");
-                return;
-            }
+            let typed = get_text(ui.set_pw);
             match password::normalize(&typed) {
                 Some(chosen) => match store::set_password(&chosen) {
-                    Ok(()) => ui.shared.update(|v| {
-                        v.password = chosen;
-                        v.notice =
-                            "Password changed. It stays this way until you change it again.".into();
-                    }),
-                    Err(error) => ui
-                        .shared
-                        .update(|v| v.notice = format!("Could not set the password: {error:#}")),
+                    Ok(()) => {
+                        ui.shared.update(|v| {
+                            v.password = chosen.clone();
+                            v.notice.clear();
+                        });
+                        set_text(ui.set_pw, "");
+                        // A plain confirmation, so it is obvious the password took effect.
+                        info(
+                            window,
+                            &format!(
+                                "Your password is now:\r\n\r\n{}\r\n\r\nIt stays this way until you change it again. Share it with people you want to let in.",
+                                password::display(&chosen)
+                            ),
+                        );
+                    }
+                    Err(error) => {
+                        message(&format!("Could not save the password: {error:#}"));
+                    }
                 },
-                None => ui.shared.update(|v| {
-                    v.notice =
-                        "The new password must be 8 to 24 letters and digits, without 0, 1, O or I."
-                            .into();
-                }),
+                None => {
+                    message(
+                        "The password must be 8 to 24 letters and digits, with no spaces and without 0, 1, O or I. Type a new one and press Set password.",
+                    );
+                }
             }
-            set_text(ui.current_pw, "");
-            set_text(ui.set_pw, "");
         }
         ID_SAVE_HOTKEY => {
             let chosen = hotkey_box_value(ui.hotkey);
             match store::set_hotkey(chosen) {
                 Ok(()) => {
                     let registered = host::apply_hotkey();
-                    ui.shared.update(|v| {
-                        v.hotkey = chosen;
-                        v.notice = if registered {
-                            format!("Emergency disconnect hotkey is now {}.", chosen.label())
-                        } else {
-                            format!(
-                                "{} is used by another program and could not be registered. Choose a different combination.",
-                                chosen.label()
-                            )
-                        };
-                    });
+                    ui.shared.update(|v| v.hotkey = chosen);
+                    if registered {
+                        info(
+                            window,
+                            &format!("Emergency disconnect hotkey is now {}.", chosen.label()),
+                        );
+                    } else {
+                        message(&format!(
+                            "{} is used by another program and could not be set. Press a different combination and Save again.",
+                            chosen.label()
+                        ));
+                    }
                 }
                 Err(error) => {
                     set_hotkey_box(ui.hotkey, view.hotkey);
-                    ui.shared.update(|v| v.notice = format!("{error:#}"));
+                    message(&format!("{error:#}"));
                 }
             }
         }
