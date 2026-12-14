@@ -260,7 +260,7 @@ pub fn run() -> i32 {
         if !host::apply_hotkey() {
             shared.update(|v| {
                 v.notice =
-                    "The emergency hotkey Ctrl+Shift+F12 is in use by another program, so it may not work here. Close that program if you need it."
+                    "The emergency hotkey Ctrl+O is in use by another program, so it may not work here. Close that program if you need it."
                         .into();
             });
         }
@@ -495,7 +495,7 @@ unsafe fn build(
     );
     labels.push(m.make(
         "STATIC",
-        "Emergency disconnect: press Ctrl + Shift + F12 any time to end every remote session at once.",
+        "Emergency disconnect: press Ctrl + O on this computer's keyboard to end every remote session at once.",
         0,
         0,
         0,

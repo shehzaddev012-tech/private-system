@@ -117,7 +117,8 @@ pub fn request_disconnect() {
     }
 }
 
-/// The emergency hotkey (Ctrl+Shift+F12): end every active session at once. Each session
+/// The emergency hotkey (Ctrl+O, pressed at this computer's own keyboard): end every
+/// active session at once. Each session
 /// ending stops its screen streaming and its remote mouse and keyboard, and closes its
 /// connection. This computer keeps running and stays registered, but nothing reconnects on
 /// its own: a viewer (authorized or not) only comes back when someone clicks Connect again,

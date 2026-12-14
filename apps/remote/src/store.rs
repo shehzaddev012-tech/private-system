@@ -91,24 +91,24 @@ pub fn save_hub(address: &str) -> Result<()> {
 /// The global key combination that ends every remote session at once.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Hotkey {
-    /// `MOD_CONTROL | MOD_SHIFT` bits, as `RegisterHotKey` takes them.
+    /// `MOD_CONTROL` bits, as `RegisterHotKey` takes them.
     pub modifiers: u32,
     /// Virtual-key code.
     pub key: u32,
 }
 
 const MOD_CONTROL: u32 = 2;
-const MOD_SHIFT: u32 = 4;
 
 impl Hotkey {
-    /// The one shortcut: Ctrl+Shift+F12 (0x7B is VK_F12).
+    /// The one shortcut: Ctrl+O (0x4F is the letter O). Chosen because function keys
+    /// often need the Fn key on laptops, which made the old F12 combination unreliable.
     pub const DEFAULT: Hotkey = Hotkey {
-        modifiers: MOD_CONTROL | MOD_SHIFT,
-        key: 0x7B,
+        modifiers: MOD_CONTROL,
+        key: 0x4F,
     };
 }
 
-/// The emergency disconnect hotkey. Fixed at Ctrl+Shift+F12: one shortcut, nothing to set.
+/// The emergency disconnect hotkey. Fixed at Ctrl+O: one shortcut, nothing to set.
 pub fn hotkey() -> Hotkey {
     Hotkey::DEFAULT
 }
