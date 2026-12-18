@@ -30,7 +30,7 @@ Do not invent features, numbers, certifications, customers or testimonials. Ever
   - By default the person at the shared computer must click **Yes** before anyone can see or control it.
   - Unattended access (no prompt) is an opt-in setting with a warning.
 - **Always visible:**
-  - While a session runs, a red bar on the shared computer shows who is connected and has a **Disconnect** button (also Ctrl+Alt+F12).
+  - While a session runs, a red bar on the shared computer shows who is connected and has a **Disconnect** button (or press Ctrl+Shift+F12 on the host's own keyboard).
   - Only the person at that computer can press it.
   - That person's own mouse and keyboard always take priority over the remote person's.
 - **Security:**

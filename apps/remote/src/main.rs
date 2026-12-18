@@ -7,6 +7,8 @@ mod clipboard;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+mod net;
+#[cfg(windows)]
 mod screen;
 #[cfg(windows)]
 mod state;

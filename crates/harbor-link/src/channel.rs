@@ -101,6 +101,12 @@ pub struct LinkStats {
     pub window: u64,
     /// Bytes waiting in the bulk lane.
     pub queued_bulk: usize,
+    /// How long flow-controlled bytes have been on their way without the peer
+    /// acknowledging any of them (zero while nothing is outstanding). Seconds of this on a
+    /// connection that normally acknowledges every round trip mean its network path has
+    /// stopped delivering: TCP is resending into a black hole, each time waiting twice as
+    /// long, and only a fresh connection gets things moving again.
+    pub ack_wait: Duration,
 }
 
 /// Window control and link estimates for the flow-controlled lanes.
@@ -118,6 +124,9 @@ struct Flow {
     rtts: VecDeque<(Instant, Duration)>,
     /// Smoothed RTT in seconds (0 until measured).
     srtt: f64,
+    /// When the peer last acknowledged something new, or when bytes went out with nothing
+    /// outstanding before: the start of the current wait, for [`LinkStats::ack_wait`].
+    progress_at: Instant,
 }
 
 /// Queueing delay the window aims for. Small enough that audio and input barely notice
@@ -142,6 +151,16 @@ impl Flow {
             bandwidth: VecDeque::new(),
             rtts: VecDeque::new(),
             srtt: 0.0,
+            progress_at: Instant::now(),
+        }
+    }
+
+    /// See [`LinkStats::ack_wait`].
+    fn ack_wait(&self, now: Instant) -> Duration {
+        if self.sent > self.acked {
+            now.saturating_duration_since(self.progress_at)
+        } else {
+            Duration::ZERO
         }
     }
 
@@ -160,6 +179,9 @@ impl Flow {
     }
 
     fn on_sent(&mut self, bytes: usize, now: Instant) {
+        if self.sent == self.acked {
+            self.progress_at = now;
+        }
         self.sent += bytes as u64;
         self.sends.push_back((self.sent, now));
     }
@@ -189,6 +211,7 @@ impl Flow {
             sample = Some(now - when);
         }
         self.acked = total;
+        self.progress_at = now;
         if let Some(rtt) = sample {
             self.rtts.push_back((now, rtt));
             self.srtt = if self.srtt == 0.0 {
@@ -425,6 +448,7 @@ impl Sender {
                 .map(Vec::len)
                 .sum::<usize>()
                 - queues.progress[Lane::Bulk.index()],
+            ack_wait: flow.ack_wait(Instant::now()),
         }
     }
 
@@ -458,6 +482,18 @@ impl Receiver {
     /// Refuse messages on `lane` larger than `max` bytes (0 forbids the lane).
     pub fn set_limit(&mut self, lane: Lane, max: usize) {
         self.limits[lane.index()] = max;
+    }
+
+    /// Make [`Receiver::receive`] fail once nothing at all (not even a keepalive) has
+    /// arrived for `limit`, so a connection whose network path silently vanished is
+    /// noticed instead of waited on forever. `None` waits indefinitely.
+    ///
+    /// Set on the very socket this receiver reads. On Windows a read timeout set through
+    /// a `try_clone`d handle does not apply to the original, so setting it on a clone
+    /// silently does nothing.
+    pub fn set_idle_timeout(&self, limit: Option<Duration>) -> Result<()> {
+        self.stream.set_read_timeout(limit)?;
+        Ok(())
     }
 
     /// The next complete message on any lane. Any error ends the session.
@@ -540,16 +576,41 @@ pub fn close(stream: &TcpStream) {
     let _ = stream.shutdown(Shutdown::Both);
 }
 
+/// Whether the viewer is connecting because someone asked it to, or reconnecting by itself
+/// after its connection was lost. Carried, encrypted and authenticated, in the last
+/// handshake message, so a host can refuse to be reconnected to automatically after it
+/// ended a session on purpose -- even if the goodbye never reached the viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attempt {
+    /// Someone clicked Connect. Older viewers always look like this.
+    Manual,
+    /// The viewer lost its connection and is restoring it without anyone asking.
+    Automatic,
+}
+
+const AUTOMATIC_ATTEMPT: &[u8] = &[1];
+
+/// [`host_handshake_attempt`] for callers that do not care how the viewer came to connect.
+pub fn host_handshake(
+    stream: TcpStream,
+    identity: &Identity,
+    psk: &[u8; 32],
+) -> Result<(Sender, Receiver, [u8; 32])> {
+    let (sender, receiver, viewer, _) = host_handshake_attempt(stream, identity, psk)?;
+    Ok((sender, receiver, viewer))
+}
+
 /// Host side, on a freshly paired connection: tell the viewer to go ahead, then handshake.
 ///
 /// Also returns the viewer's static public key, which the handshake proved it holds the
 /// private half of. A viewer that keeps the same key between runs can be recognised, and
-/// remembered as approved, by that key.
-pub fn host_handshake(
+/// remembered as approved, by that key. And whether this is an [`Attempt::Automatic`]
+/// reconnect.
+pub fn host_handshake_attempt(
     mut stream: TcpStream,
     identity: &Identity,
     psk: &[u8; 32],
-) -> Result<(Sender, Receiver, [u8; 32])> {
+) -> Result<(Sender, Receiver, [u8; 32], Attempt)> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -558,12 +619,17 @@ pub fn host_handshake(
     handshake.read_message(&read_packet(&mut stream)?)?;
     write_packet(&mut stream, &handshake.write_message(b"")?)?;
     // Fails here when the viewer does not know the password.
-    handshake.read_message(&read_packet(&mut stream)?)?;
+    let payload = handshake.read_message(&read_packet(&mut stream)?)?;
+    let attempt = if payload == AUTOMATIC_ATTEMPT {
+        Attempt::Automatic
+    } else {
+        Attempt::Manual
+    };
     let (transport, viewer_key) = handshake.into_transport()?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     let (sender, receiver) = split(stream, transport)?;
-    Ok((sender, receiver, *viewer_key.as_bytes()))
+    Ok((sender, receiver, *viewer_key.as_bytes(), attempt))
 }
 
 /// Host side: tell a viewer we are already in a session, then hang up.
@@ -575,9 +641,19 @@ pub fn refuse_busy(mut stream: TcpStream) {
 /// Viewer side, on a freshly paired connection. `identity` is this computer's own key: the
 /// host learns its public half and may remember it as approved for next time.
 pub fn viewer_handshake(
+    stream: TcpStream,
+    identity: &Identity,
+    psk: &[u8; 32],
+) -> Result<(Sender, Receiver)> {
+    viewer_handshake_as(stream, identity, psk, Attempt::Manual)
+}
+
+/// [`viewer_handshake`], telling the host whether this is an automatic reconnect.
+pub fn viewer_handshake_as(
     mut stream: TcpStream,
     identity: &Identity,
     psk: &[u8; 32],
+    attempt: Attempt,
 ) -> Result<(Sender, Receiver)> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -594,7 +670,12 @@ pub fn viewer_handshake(
     let mut handshake = Handshake::initiator_psk(&identity.agreement_secret(), psk)?;
     write_packet(&mut stream, &handshake.write_message(b"")?)?;
     handshake.read_message(&read_packet(&mut stream)?)?;
-    write_packet(&mut stream, &handshake.write_message(b"")?)?;
+    let payload: &[u8] = match attempt {
+        // Exactly what every earlier viewer sent, so nothing changes for a manual connect.
+        Attempt::Manual => b"",
+        Attempt::Automatic => AUTOMATIC_ATTEMPT,
+    };
+    write_packet(&mut stream, &handshake.write_message(payload)?)?;
     let (transport, _) = handshake.into_transport()?;
     // The person at the host may take a while to press Allow, so no read timeout now.
     stream.set_read_timeout(None)?;
@@ -1130,5 +1211,524 @@ mod tests {
             small.1,
             big.1
         );
+    }
+
+    /// What a [`faulty_link`] does to the traffic passing through it right now.
+    #[derive(Default)]
+    struct Faults {
+        /// Silently discard everything going viewer -> host (the TCP connections stay up).
+        to_host: AtomicBool,
+        /// Silently discard everything going host -> viewer.
+        to_viewer: AtomicBool,
+        /// Delay each piece by a random 0..=this many ms, keeping the order.
+        jitter_ms: std::sync::atomic::AtomicU64,
+    }
+
+    /// A TCP relay between a viewer and a host that can silently drop packets in either
+    /// direction, like a router or NAT that lost track of a connection, or add jitter.
+    /// Unlike closing a socket, nothing tells either end that anything is wrong: the
+    /// only sign is that data stops arriving, exactly as in the field. Every connection
+    /// made to the returned address is relayed, so reconnecting through it works.
+    fn faulty_link(target: std::net::SocketAddr, faults: Arc<Faults>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { return };
+                let Ok(server) = TcpStream::connect(target) else {
+                    return;
+                };
+                let pipe = |mut from: TcpStream, to: TcpStream, toward_host: bool| {
+                    let faults = faults.clone();
+                    let queue: DelayQueue = Arc::default();
+                    let feeder = queue.clone();
+                    thread::spawn(move || {
+                        let mut buf = vec![0u8; 1460];
+                        let mut seed = 0x2545_F491_u64 ^ u64::from(toward_host);
+                        let mut last_due = Instant::now();
+                        while let Ok(n) = from.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            let dropping = if toward_host {
+                                faults.to_host.load(Ordering::SeqCst)
+                            } else {
+                                faults.to_viewer.load(Ordering::SeqCst)
+                            };
+                            if dropping {
+                                continue;
+                            }
+                            seed ^= seed << 13;
+                            seed ^= seed >> 7;
+                            seed ^= seed << 17;
+                            let jitter = faults.jitter_ms.load(Ordering::SeqCst);
+                            let wait = if jitter == 0 { 0 } else { seed % (jitter + 1) };
+                            // Never before the previous piece: a jittery link still keeps
+                            // a TCP stream in order.
+                            let due = (Instant::now() + Duration::from_millis(wait)).max(last_due);
+                            last_due = due;
+                            let (lock, wake) = &*feeder;
+                            lock.lock().unwrap().push_back((due, buf[..n].to_vec()));
+                            wake.notify_one();
+                        }
+                        // An empty piece passes the close on, after everything before it;
+                        // a black hole swallows the close too.
+                        let swallowed = if toward_host {
+                            faults.to_host.load(Ordering::SeqCst)
+                        } else {
+                            faults.to_viewer.load(Ordering::SeqCst)
+                        };
+                        if swallowed {
+                            return;
+                        }
+                        let (lock, wake) = &*feeder;
+                        lock.lock().unwrap().push_back((last_due, Vec::new()));
+                        wake.notify_one();
+                    });
+                    thread::spawn(move || {
+                        let mut to = to;
+                        loop {
+                            let (due, data) = {
+                                let (lock, wake) = &*queue;
+                                let mut q = lock.lock().unwrap();
+                                while q.is_empty() {
+                                    q = wake.wait(q).unwrap();
+                                }
+                                q.pop_front().unwrap()
+                            };
+                            let now = Instant::now();
+                            if due > now {
+                                thread::sleep(due - now);
+                            }
+                            if data.is_empty() {
+                                let _ = to.shutdown(std::net::Shutdown::Write);
+                                break;
+                            }
+                            if to.write_all(&data).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                };
+                pipe(
+                    client.try_clone().unwrap(),
+                    server.try_clone().unwrap(),
+                    true,
+                );
+                pipe(server, client, false);
+            }
+        });
+        address
+    }
+
+    /// A host and a viewer connected through a [`faulty_link`].
+    fn session_through(faults: &Arc<Faults>) -> ((Sender, Receiver), (Sender, Receiver)) {
+        let identity = Identity::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = faulty_link(listener.local_addr().unwrap(), faults.clone());
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            host_handshake(stream, &identity, &[5; 32]).unwrap()
+        });
+        let viewer = viewer_handshake(
+            TcpStream::connect(link).unwrap(),
+            &Identity::generate(),
+            &[5; 32],
+        )
+        .unwrap();
+        let (host_tx, host_rx, _) = host.join().unwrap();
+        ((host_tx, host_rx), viewer)
+    }
+
+    /// Sends a small control message every `every` until told to stop, like the host's
+    /// once-a-second status and the viewer's keepalive ping.
+    fn heartbeat(sender: Sender, every: Duration) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                if sender.send(Lane::Control, b"beat".to_vec()).is_err() {
+                    return;
+                }
+                thread::sleep(every);
+            }
+        });
+        stop
+    }
+
+    /// Reads until `receive` fails; returns when that was and whether it failed because
+    /// nothing arrived within the idle timeout.
+    fn read_until_failure(mut receiver: Receiver) -> thread::JoinHandle<(Instant, bool)> {
+        thread::spawn(move || loop {
+            if let Err(error) = receiver.receive() {
+                let silent = error.chain().any(|c| {
+                    c.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        )
+                    })
+                });
+                return (Instant::now(), silent);
+            }
+        })
+    }
+
+    const BEAT: Duration = Duration::from_millis(100);
+    const SILENCE: Duration = Duration::from_millis(1500);
+
+    /// The regression behind the frozen sessions: the timeout must be on the socket the
+    /// receiver actually reads, and must end a read that would otherwise block forever.
+    #[test]
+    fn idle_timeout_ends_a_read_on_a_silent_connection() {
+        let ((_host_tx, host_rx), (_viewer_tx, _viewer_rx)) = session_through(&Arc::default());
+        host_rx
+            .set_idle_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let start = Instant::now();
+        let (at, lost) = read_until_failure(host_rx).join().unwrap();
+        let waited = at - start;
+        assert!(lost, "it must fail because of the silence");
+        assert!(
+            waited >= Duration::from_millis(400) && waited < Duration::from_secs(3),
+            "{waited:?}"
+        );
+    }
+
+    #[test]
+    fn a_healthy_connection_with_heartbeats_stays_up() {
+        let faults = Arc::<Faults>::default();
+        let ((host_tx, host_rx), (viewer_tx, viewer_rx)) = session_through(&faults);
+        host_rx.set_idle_timeout(Some(SILENCE)).unwrap();
+        viewer_rx.set_idle_timeout(Some(SILENCE)).unwrap();
+        let (a, b) = (heartbeat(host_tx, BEAT), heartbeat(viewer_tx, BEAT));
+        let (host, viewer) = (read_until_failure(host_rx), read_until_failure(viewer_rx));
+        thread::sleep(Duration::from_secs(4));
+        assert!(!host.is_finished() && !viewer.is_finished());
+        a.store(true, Ordering::SeqCst);
+        b.store(true, Ordering::SeqCst);
+    }
+
+    /// Normal internet jitter, here up to 4x the heartbeat interval (the real ratio of the
+    /// 12 s viewer limit to the 1 s heartbeat is far more forgiving), never trips the limit.
+    #[test]
+    fn jitter_does_not_disconnect() {
+        let faults = Arc::<Faults>::default();
+        faults.jitter_ms.store(400, Ordering::SeqCst);
+        let ((host_tx, host_rx), (viewer_tx, viewer_rx)) = session_through(&faults);
+        host_rx.set_idle_timeout(Some(SILENCE)).unwrap();
+        viewer_rx.set_idle_timeout(Some(SILENCE)).unwrap();
+        let (a, b) = (heartbeat(host_tx, BEAT), heartbeat(viewer_tx, BEAT));
+        let (host, viewer) = (read_until_failure(host_rx), read_until_failure(viewer_rx));
+        thread::sleep(Duration::from_secs(5));
+        assert!(!host.is_finished(), "host gave up under jitter");
+        assert!(!viewer.is_finished(), "viewer gave up under jitter");
+        a.store(true, Ordering::SeqCst);
+        b.store(true, Ordering::SeqCst);
+    }
+
+    /// Packets toward the host vanish (what the relay recording showed): the host notices
+    /// within its limit and closes the connection, and that close reaches the viewer, whose
+    /// direction still works, so it can reconnect at once instead of waiting out its own
+    /// limit.
+    #[test]
+    fn silent_drop_toward_the_host_is_noticed_by_the_host() {
+        let faults = Arc::<Faults>::default();
+        let ((host_tx, host_rx), (viewer_tx, viewer_rx)) = session_through(&faults);
+        host_rx.set_idle_timeout(Some(SILENCE)).unwrap();
+        viewer_rx.set_idle_timeout(Some(SILENCE)).unwrap();
+        let (a, b) = (heartbeat(host_tx, BEAT), heartbeat(viewer_tx, BEAT));
+        let (host, viewer) = (read_until_failure(host_rx), read_until_failure(viewer_rx));
+        thread::sleep(Duration::from_millis(500));
+        let dropped = Instant::now();
+        faults.to_host.store(true, Ordering::SeqCst);
+        let (at, lost) = host.join().unwrap();
+        assert!(lost);
+        assert!(
+            at - dropped < SILENCE + Duration::from_secs(1),
+            "{:?}",
+            at - dropped
+        );
+        let (ended, _) = viewer.join().unwrap();
+        assert!(ended - at < Duration::from_secs(1), "{:?}", ended - at);
+        a.store(true, Ordering::SeqCst);
+        b.store(true, Ordering::SeqCst);
+    }
+
+    /// The host becomes unreachable in the middle of streaming the screen: the viewer,
+    /// receiving neither frames nor status, notices within its limit.
+    #[test]
+    fn host_unreachable_while_streaming_is_noticed_by_the_viewer() {
+        let faults = Arc::<Faults>::default();
+        let ((host_tx, host_rx), (viewer_tx, viewer_rx)) = session_through(&faults);
+        viewer_rx.set_idle_timeout(Some(SILENCE)).unwrap();
+        let drain = thread::spawn(move || {
+            let mut rx = host_rx;
+            while rx.receive().is_ok() {}
+        });
+        let streaming = Arc::new(AtomicBool::new(true));
+        let flag = streaming.clone();
+        let frames = host_tx.clone();
+        thread::spawn(move || {
+            while flag.load(Ordering::SeqCst) {
+                if frames.queued(Lane::Bulk) == 0
+                    && frames.send(Lane::Bulk, vec![7u8; 60_000]).is_err()
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let a = heartbeat(host_tx.clone(), BEAT);
+        let b = heartbeat(viewer_tx.clone(), BEAT);
+        let viewer = read_until_failure(viewer_rx);
+        thread::sleep(Duration::from_millis(800));
+        let dropped = Instant::now();
+        faults.to_viewer.store(true, Ordering::SeqCst);
+        let (at, lost) = viewer.join().unwrap();
+        assert!(lost);
+        assert!(
+            at - dropped < SILENCE + Duration::from_secs(1),
+            "{:?}",
+            at - dropped
+        );
+        streaming.store(false, Ordering::SeqCst);
+        a.store(true, Ordering::SeqCst);
+        b.store(true, Ordering::SeqCst);
+        host_tx.shutdown();
+        viewer_tx.shutdown();
+        let _ = drain.join();
+    }
+
+    #[test]
+    fn silent_drop_both_ways_is_noticed_by_both_ends() {
+        let faults = Arc::<Faults>::default();
+        let ((host_tx, host_rx), (viewer_tx, viewer_rx)) = session_through(&faults);
+        host_rx.set_idle_timeout(Some(SILENCE)).unwrap();
+        viewer_rx.set_idle_timeout(Some(SILENCE)).unwrap();
+        let (a, b) = (heartbeat(host_tx, BEAT), heartbeat(viewer_tx, BEAT));
+        let (host, viewer) = (read_until_failure(host_rx), read_until_failure(viewer_rx));
+        thread::sleep(Duration::from_millis(500));
+        let dropped = Instant::now();
+        faults.to_host.store(true, Ordering::SeqCst);
+        faults.to_viewer.store(true, Ordering::SeqCst);
+        for (at, lost) in [host.join().unwrap(), viewer.join().unwrap()] {
+            assert!(lost);
+            assert!(
+                at - dropped < SILENCE + Duration::from_secs(1),
+                "{:?}",
+                at - dropped
+            );
+        }
+        a.store(true, Ordering::SeqCst);
+        b.store(true, Ordering::SeqCst);
+    }
+
+    /// After the network comes back, a new connection through the same path works again
+    /// (the reconnect), and the dead one stays dead rather than being mixed with it.
+    #[test]
+    fn a_new_connection_works_after_the_network_recovers() {
+        let faults = Arc::<Faults>::default();
+        let identity = Arc::new(Identity::generate());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let link = faulty_link(listener.local_addr().unwrap(), faults.clone());
+        let host_identity = identity.clone();
+        let host = thread::spawn(move || {
+            (0..2)
+                .map(|_| {
+                    let (stream, _) = listener.accept().unwrap();
+                    host_handshake(stream, &host_identity, &[5; 32]).unwrap()
+                })
+                .collect::<Vec<_>>()
+        });
+        let viewer_key = Identity::generate();
+        let (_old_tx, old_rx) =
+            viewer_handshake(TcpStream::connect(link).unwrap(), &viewer_key, &[5; 32]).unwrap();
+        old_rx
+            .set_idle_timeout(Some(Duration::from_millis(700)))
+            .unwrap();
+        faults.to_viewer.store(true, Ordering::SeqCst);
+        let (_, lost) = read_until_failure(old_rx).join().unwrap();
+        assert!(lost);
+        faults.to_viewer.store(false, Ordering::SeqCst);
+        let (new_tx, mut new_rx) =
+            viewer_handshake(TcpStream::connect(link).unwrap(), &viewer_key, &[5; 32]).unwrap();
+        let mut sessions = host.join().unwrap();
+        let (fresh_tx, mut fresh_rx, fresh_key) = sessions.pop().unwrap();
+        let (_, _, old_key) = sessions.pop().unwrap();
+        // Same viewer key both times, which is what lets the host skip the approval
+        // prompt and retire the dead session.
+        assert_eq!(fresh_key, old_key);
+        fresh_tx
+            .send(Lane::Control, b"frame after recovery".to_vec())
+            .unwrap();
+        assert_eq!(new_rx.receive().unwrap().1, b"frame after recovery");
+        new_tx
+            .send(Lane::Control, b"click after recovery".to_vec())
+            .unwrap();
+        assert_eq!(fresh_rx.receive().unwrap().1, b"click after recovery");
+    }
+
+    #[test]
+    fn ack_wait_counts_only_unacknowledged_time() {
+        let start = Instant::now();
+        let mut flow = Flow::new();
+        assert_eq!(
+            flow.ack_wait(start + Duration::from_secs(9)),
+            Duration::ZERO
+        );
+        flow.on_sent(1000, start);
+        assert_eq!(
+            flow.ack_wait(start + Duration::from_secs(3)),
+            Duration::from_secs(3)
+        );
+        // Anything new acknowledged restarts the wait, even with bytes still outstanding.
+        flow.on_ack(400, start + Duration::from_secs(3));
+        assert_eq!(
+            flow.ack_wait(start + Duration::from_secs(4)),
+            Duration::from_secs(1)
+        );
+        // A repeated (old) acknowledgement is no progress.
+        flow.on_ack(400, start + Duration::from_secs(4));
+        assert_eq!(
+            flow.ack_wait(start + Duration::from_secs(5)),
+            Duration::from_secs(2)
+        );
+        flow.on_ack(1000, start + Duration::from_secs(5));
+        assert_eq!(
+            flow.ack_wait(start + Duration::from_secs(60)),
+            Duration::ZERO
+        );
+        // A new send after an idle spell starts a new wait, not one dating from the idle.
+        flow.on_sent(10, start + Duration::from_secs(60));
+        assert_eq!(
+            flow.ack_wait(start + Duration::from_secs(61)),
+            Duration::from_secs(1)
+        );
+    }
+
+    /// Keeps the host's screen lane full, like a busy screen, until told to stop.
+    fn busy_screen(sender: Sender) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                if sender.queued(Lane::Bulk) < 2
+                    && sender.send(Lane::Bulk, vec![7; 60_000]).is_err()
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        stop
+    }
+
+    /// Longest [`LinkStats::ack_wait`] seen over `span`, sampled every 20 ms.
+    fn worst_ack_wait(sender: &Sender, span: Duration) -> Duration {
+        let until = Instant::now() + span;
+        let mut worst = Duration::ZERO;
+        while Instant::now() < until {
+            worst = worst.max(sender.stats().ack_wait);
+            thread::sleep(Duration::from_millis(20));
+        }
+        worst
+    }
+
+    /// When the path stops delivering, the wait for an acknowledgement grows without bound;
+    /// that is what the host uses to give up on a stuck connection.
+    #[test]
+    fn ack_wait_grows_when_the_path_stops_delivering() {
+        let faults = Arc::new(Faults::default());
+        let ((host_tx, mut host_rx), (_viewer_tx, mut viewer_rx)) = session_through(&faults);
+        thread::spawn(move || while host_rx.receive().is_ok() {});
+        thread::spawn(move || while viewer_rx.receive().is_ok() {});
+        let stop = busy_screen(host_tx.clone());
+        assert!(worst_ack_wait(&host_tx, Duration::from_secs(1)) < Duration::from_millis(500));
+        faults.to_viewer.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(1500));
+        assert!(host_tx.stats().ack_wait >= Duration::from_millis(1200));
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Normal congestion is not a stall: on a saturated 200 kbit/s link that queues
+    /// everything (a bloated buffer, 150 ms away) acknowledgements keep coming, so the wait
+    /// stays far below the host's 12 s give-up limit.
+    #[test]
+    fn a_congested_slow_link_never_looks_stuck() {
+        let identity = Identity::generate();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow = slow_link(
+            listener.local_addr().unwrap(),
+            25_000.0,
+            Duration::from_millis(150),
+        );
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            host_handshake(stream, &identity, &[9; 32]).unwrap()
+        });
+        let (_viewer_tx, mut viewer_rx) = viewer_handshake(
+            TcpStream::connect(slow).unwrap(),
+            &Identity::generate(),
+            &[9; 32],
+        )
+        .unwrap();
+        let (host_tx, mut host_rx, _) = host.join().unwrap();
+        thread::spawn(move || while host_rx.receive().is_ok() {});
+        thread::spawn(move || while viewer_rx.receive().is_ok() {});
+        let stop = busy_screen(host_tx.clone());
+        let worst = worst_ack_wait(&host_tx, Duration::from_secs(10));
+        stop.store(true, Ordering::SeqCst);
+        assert!(
+            worst < Duration::from_millis(2500),
+            "worst ack wait {worst:?}"
+        );
+    }
+
+    /// Heavy jitter (each piece delayed a random 0-400 ms) is not a stall either.
+    #[test]
+    fn jitter_never_looks_stuck() {
+        let faults = Arc::new(Faults::default());
+        faults.jitter_ms.store(400, Ordering::SeqCst);
+        let ((host_tx, mut host_rx), (_viewer_tx, mut viewer_rx)) = session_through(&faults);
+        thread::spawn(move || while host_rx.receive().is_ok() {});
+        thread::spawn(move || while viewer_rx.receive().is_ok() {});
+        let stop = busy_screen(host_tx.clone());
+        let worst = worst_ack_wait(&host_tx, Duration::from_secs(6));
+        stop.store(true, Ordering::SeqCst);
+        assert!(
+            worst < Duration::from_millis(2500),
+            "worst ack wait {worst:?}"
+        );
+    }
+
+    /// The host learns, from the handshake itself, whether a viewer is reconnecting on its
+    /// own; a viewer that does not say so (every older one) counts as someone connecting.
+    #[test]
+    fn the_host_learns_how_the_viewer_came_to_connect() {
+        for (attempt, expected) in [
+            (None, Attempt::Manual),
+            (Some(Attempt::Manual), Attempt::Manual),
+            (Some(Attempt::Automatic), Attempt::Automatic),
+        ] {
+            let identity = Identity::generate();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let host = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                host_handshake_attempt(stream, &identity, &[2; 32]).unwrap()
+            });
+            let stream = TcpStream::connect(address).unwrap();
+            let (viewer_tx, _viewer_rx) = match attempt {
+                None => viewer_handshake(stream, &Identity::generate(), &[2; 32]),
+                Some(a) => viewer_handshake_as(stream, &Identity::generate(), &[2; 32], a),
+            }
+            .unwrap();
+            let (_host_tx, mut host_rx, _, seen) = host.join().unwrap();
+            assert_eq!(seen, expected);
+            // And the session works normally afterwards.
+            viewer_tx.send(Lane::Control, b"hello".to_vec()).unwrap();
+            assert_eq!(host_rx.receive().unwrap().1, b"hello");
+        }
     }
 }

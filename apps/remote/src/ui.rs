@@ -257,13 +257,6 @@ pub fn run() -> i32 {
             ShowWindow(window, SW_SHOW);
         }
         host::start(shared.clone());
-        if !host::apply_hotkey() {
-            shared.update(|v| {
-                v.notice =
-                    "The emergency hotkey Ctrl+O is in use by another program, so it may not work here. Close that program if you need it."
-                        .into();
-            });
-        }
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
@@ -495,7 +488,7 @@ unsafe fn build(
     );
     labels.push(m.make(
         "STATIC",
-        "Emergency disconnect: press Ctrl + O on this computer's keyboard to end every remote session at once.",
+        "Emergency disconnect: press Ctrl + Shift + F12 on this computer's own keyboard to end every remote session at once.",
         0,
         0,
         0,

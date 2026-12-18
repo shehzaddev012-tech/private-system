@@ -88,31 +88,6 @@ pub fn save_hub(address: &str) -> Result<()> {
     fs::write(dir().join("server.txt"), address.trim()).context("cannot save the server address")
 }
 
-/// The global key combination that ends every remote session at once.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Hotkey {
-    /// `MOD_CONTROL` bits, as `RegisterHotKey` takes them.
-    pub modifiers: u32,
-    /// Virtual-key code.
-    pub key: u32,
-}
-
-const MOD_CONTROL: u32 = 2;
-
-impl Hotkey {
-    /// The one shortcut: Ctrl+O (0x4F is the letter O). Chosen because function keys
-    /// often need the Fn key on laptops, which made the old F12 combination unreliable.
-    pub const DEFAULT: Hotkey = Hotkey {
-        modifiers: MOD_CONTROL,
-        key: 0x4F,
-    };
-}
-
-/// The emergency disconnect hotkey. Fixed at Ctrl+O: one shortcut, nothing to set.
-pub fn hotkey() -> Hotkey {
-    Hotkey::DEFAULT
-}
-
 /// A viewer the person at this computer has approved once. It may connect again, with the
 /// password, without being asked about each time.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -299,7 +274,7 @@ pub fn log_declined(peer: &str) -> Result<()> {
     ))
 }
 
-/// Record that every session was ended with the emergency hotkey.
+/// Record that every session was ended with the emergency hotkey (Ctrl+Shift+F12).
 pub fn log_emergency() -> Result<()> {
     append_log(&format!(
         "{}  emergency disconnect: every session ended",

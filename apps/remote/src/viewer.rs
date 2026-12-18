@@ -49,8 +49,20 @@ const WM_FRAME: u32 = WM_APP + 1;
 const WM_ENDED: u32 = WM_APP + 2;
 // Not exported by the Win32_UI_WindowsAndMessaging feature of windows-sys.
 const KILL_FOCUS: u32 = 0x0008;
-/// Idle sessions send a message this often so the hub does not drop them.
-const KEEPALIVE: Duration = Duration::from_secs(10);
+/// While nothing else goes out, a ping this often: it keeps the hub from dropping an idle
+/// session, and is what lets the host notice quickly when nothing from here gets through
+/// any more (it gives up after 12 s of silence).
+const KEEPALIVE: Duration = Duration::from_secs(2);
+/// The host sends its status line every second, so this long with nothing at all from
+/// it means the connection has stopped delivering. Ordinary congestion only delays the
+/// heartbeat by a fraction of that, and TCP's own resend waits on a lossy uplink (up to
+/// about 9.5 s, then recovering by themselves) still fit; a path that has gone dead is
+/// better left for a fresh connection, which takes two or three seconds, than waited out.
+/// Matches the host's own stuck limit, so whichever side sees it first, both agree.
+const HOST_SILENCE_LIMIT: Duration = Duration::from_secs(12);
+/// Longest wait between reconnect attempts.
+const RECONNECT_MAX_WAIT: Duration = Duration::from_secs(30);
+const LOST_TEXT: &str = "Connection lost. Reconnecting...";
 
 static SCREEN: Mutex<Option<Image>> = Mutex::new(None);
 static OUTGOING: OnceLock<mpsc::Sender<ViewerMessage>> = OnceLock::new();
@@ -105,9 +117,16 @@ enum FileEvent {
 /// Set while a file is being offered or sent; the receiver thread forwards the host's
 /// replies here so the sending thread does not have to poll.
 static FILE_EVENTS: Mutex<Option<mpsc::Sender<FileEvent>>> = Mutex::new(None);
-/// A clone of the real link sender, so the file-sending thread can watch how much of
-/// its own data is still queued and pace itself without crowding out input.
-static LINK_SENDER: OnceLock<channel::Sender> = OnceLock::new();
+/// The connection in use. Replaced on every automatic reconnect and empty while
+/// reconnecting, so input typed in between is dropped rather than replayed late.
+static LINK: Mutex<Option<channel::Sender>> = Mutex::new(None);
+/// A handle on the current connection's socket, to close it.
+static LINK_SOCKET: Mutex<Option<std::net::TcpStream>> = Mutex::new(None);
+/// Bumped whenever the connection is lost or replaced, so a file transfer on the old one
+/// stops instead of waiting on it forever.
+static LINK_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Set once the person closes the viewer window: nothing is reconnected after that.
+static CLOSING: AtomicBool = AtomicBool::new(false);
 /// A file is already being sent; a second drop is ignored until it finishes.
 static FILE_SENDING: AtomicBool = AtomicBool::new(false);
 /// Refuse to even offer a file bigger than this.
@@ -127,6 +146,15 @@ fn forward(input: Input) {
         LAST_SENT.store(u32::from(x) << 16 | u32::from(y), Ordering::Relaxed);
     }
     send_message(ViewerMessage::Input(input));
+}
+
+fn current_link() -> Option<channel::Sender> {
+    LINK.lock().ok()?.clone()
+}
+
+/// Wait before reconnect attempt `attempt` (0 = the first): 1, 2, 4, 8, 16, then 30 s.
+fn retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs(1u64 << attempt.min(5)).min(RECONNECT_MAX_WAIT)
 }
 
 fn send_message(message: ViewerMessage) {
@@ -158,23 +186,45 @@ pub fn run_child(hub: &str, id_text: &str) -> i32 {
     }
 }
 
-fn run(hub: &str, id_text: &str) -> Result<()> {
-    let id = proto::parse_id(id_text).ok_or_else(|| anyhow!("the ID must be 9 digits"))?;
-    let mut typed = String::new();
-    std::io::stdin().lock().read_line(&mut typed)?;
-    let secret = password::normalize(&typed)
-        .ok_or_else(|| anyhow!("the password must be 12 letters and numbers"))?;
+/// The host said, instead of letting this viewer in, that the session is over: it was
+/// ended on purpose there, so reconnecting by itself must stop.
+#[derive(Debug)]
+struct EndedByHost;
 
-    report("status", "Contacting the server...");
-    let psk = password::psk(id, &secret)?;
+impl std::fmt::Display for EndedByHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the other computer ended the session")
+    }
+}
+
+impl std::error::Error for EndedByHost {}
+
+/// One live connection to the host.
+struct Connection {
+    sender: channel::Sender,
+    receiver: channel::Receiver,
+    socket: std::net::TcpStream,
+}
+
+/// Connect, prove the password, and wait for the host to let us in. An already approved
+/// viewer is let in at once: the host recognises this computer's key, so reconnecting
+/// never asks the person there again.
+fn connect(
+    hub: &str,
+    id: u32,
+    psk: &[u8; 32],
+    identity: &harbor_crypto::Identity,
+    attempt: channel::Attempt,
+    progress: &dyn Fn(&str),
+) -> Result<Connection> {
+    progress("Contacting the server...");
     let stream = client::view(hub, id)?;
-    let closer = stream.try_clone()?;
-    report("status", "Securing the connection...");
-    // This computer's own key: once the other person has approved it, they are not asked
-    // about it again.
-    let identity = store::identity().context("cannot read this computer's key")?;
-    let (sender, mut receiver) =
-        channel::viewer_handshake(stream, &identity, &psk).map_err(|error| {
+    // Lets Windows itself notice if this connection's network path dies while quiet.
+    let _ = crate::net::keepalive(&stream);
+    let socket = stream.try_clone()?;
+    progress("Securing the connection...");
+    let (sender, mut receiver) = channel::viewer_handshake_as(stream, identity, psk, attempt)
+        .map_err(|error| {
             // The host hangs up without a reason when the password is wrong.
             if error.to_string().contains("already in a session") {
                 error
@@ -182,19 +232,75 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
                 error.context("could not connect (wrong password?)")
             }
         })?;
-    report("status", "Waiting for the other person to click Allow...");
+    progress("Waiting for the other person to click Allow...");
     let (_, answer) = receiver.receive().context(
         "could not connect: the password is wrong, the other person closed the connection, or that computer is not accepting connections right now",
     )?;
-    ensure!(
-        HostMessage::decode(&answer).map_err(|_| anyhow!(
+    let answer = HostMessage::decode(&answer).map_err(|_| {
+        anyhow!(
             "the other computer runs an older version of Sky Bridge: install the latest on both computers"
-        ))? == HostMessage::Answer(true),
+        )
+    })?;
+    if answer == HostMessage::Ended {
+        return Err(EndedByHost.into());
+    }
+    ensure!(
+        answer == HostMessage::Answer(true),
         "the other person declined the connection"
     );
     receiver.set_limit(channel::Lane::Media, 0);
     // Pointer images can be up to 128x128.
     receiver.set_limit(channel::Lane::Control, 256 * 1024);
+    // Without this a connection whose network silently vanished is waited on forever,
+    // with the last picture frozen on screen.
+    receiver.set_idle_timeout(Some(HOST_SILENCE_LIMIT))?;
+    Ok(Connection {
+        sender,
+        receiver,
+        socket,
+    })
+}
+
+/// Make `connection` the one in use.
+fn install(connection: Connection) -> channel::Receiver {
+    *LINK.lock().unwrap() = Some(connection.sender);
+    *LINK_SOCKET.lock().unwrap() = Some(connection.socket);
+    LINK_GENERATION.fetch_add(1, Ordering::SeqCst);
+    connection.receiver
+}
+
+/// Drop the current connection: nothing more goes out on it, nothing waits on it.
+fn drop_link() {
+    if let Some(sender) = LINK.lock().unwrap().take() {
+        sender.shutdown();
+    }
+    if let Some(socket) = LINK_SOCKET.lock().unwrap().take() {
+        channel::close(&socket);
+    }
+    LINK_GENERATION.fetch_add(1, Ordering::SeqCst);
+    // A file offer waiting for an answer on the old connection gives up now.
+    *FILE_EVENTS.lock().unwrap() = None;
+}
+
+fn run(hub: &str, id_text: &str) -> Result<()> {
+    let id = proto::parse_id(id_text).ok_or_else(|| anyhow!("the ID must be 9 digits"))?;
+    let mut typed = String::new();
+    std::io::stdin().lock().read_line(&mut typed)?;
+    let secret = password::normalize(&typed)
+        .ok_or_else(|| anyhow!("the password must be 6 to 64 characters"))?;
+    let psk = password::psk(id, &secret)?;
+    // This computer's own key: once the other person has approved it, they are not asked
+    // about it again -- including when this viewer reconnects by itself.
+    let identity = store::identity().context("cannot read this computer's key")?;
+    let first = connect(
+        hub,
+        id,
+        &psk,
+        &identity,
+        channel::Attempt::Manual,
+        &|text| report("status", text),
+    )?;
+    let mut receiver = install(first);
     report("connected", "");
 
     let title = format!("Sky Bridge - {}", proto::format_id(id));
@@ -206,7 +312,6 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
     OUTGOING
         .set(queue)
         .map_err(|_| anyhow!("viewer already running"))?;
-    let _ = LINK_SENDER.set(sender.clone());
 
     thread::spawn(move || loop {
         let first = match outgoing.recv_timeout(KEEPALIVE) {
@@ -216,14 +321,21 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
         };
         let mut batch = vec![first];
         batch.extend(outgoing.try_iter());
+        // While reconnecting there is nowhere to send: drop it, rather than replaying a
+        // burst of stale clicks and keys once the connection is back.
+        let Some(sender) = current_link() else {
+            continue;
+        };
         for (index, message) in batch.iter().enumerate() {
             // Only the latest of consecutive mouse positions matters.
             let is_move = |m: Option<&ViewerMessage>| {
                 matches!(m, Some(ViewerMessage::Input(Input::Move { .. })))
             };
             let stale = is_move(Some(message)) && is_move(batch.get(index + 1));
+            // A send failing means this connection is being replaced; the receiving side
+            // notices and reconnects.
             if !stale && sender.send(message.lane(), message.encode()).is_err() {
-                return;
+                break;
             }
         }
     });
@@ -238,20 +350,73 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
     };
 
     let target = window as usize;
+    let hub = hub.to_string();
     thread::spawn(move || {
         let mut image = Image::default();
         let post = |message: u32| {
             // SAFETY: posting to a window handle is thread-safe; a stale handle fails.
             unsafe { PostMessageW(target as HWND, message, 0, 0) };
         };
-        while let Ok((_, data)) = receiver.receive() {
-            let Ok(message) = HostMessage::decode(&data) else {
+        loop {
+            if pump(&mut receiver, &mut image, speakers.as_ref(), &post) == Ending::OnPurpose
+                || CLOSING.load(Ordering::SeqCst)
+            {
                 break;
+            }
+            match reconnect(&hub, id, &psk, &identity, &post) {
+                Some(next) => receiver = next,
+                // Closing, or the host turned the reconnect away: the session is over.
+                None => break,
+            }
+        }
+        drop_link();
+        if !CLOSING.load(Ordering::SeqCst) {
+            post(WM_ENDED);
+        }
+    });
+
+    // SAFETY: standard message loop on the thread that created the window.
+    unsafe {
+        let mut message: MSG = std::mem::zeroed();
+        while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
+            DispatchMessageW(&message);
+        }
+    }
+    CLOSING.store(true, Ordering::SeqCst);
+    drop_link();
+    Ok(())
+}
+
+/// How a connection ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ending {
+    /// The host ended it on purpose ([`HostMessage::Ended`]: the emergency hotkey, the
+    /// idle limit...) or sent something this viewer cannot use: do not reconnect.
+    OnPurpose,
+    /// Silence past [`HOST_SILENCE_LIMIT`], a reset, or a close without a goodbye: the
+    /// network path went away, so reconnect.
+    Lost,
+}
+
+/// Show everything the host sends on this connection until it ends.
+fn pump(
+    receiver: &mut channel::Receiver,
+    image: &mut Image,
+    speakers: Option<&helm_audio::Player>,
+    post: &dyn Fn(u32),
+) -> Ending {
+    loop {
+        let Ok((_, data)) = receiver.receive() else {
+            return Ending::Lost;
+        };
+        {
+            let Ok(message) = HostMessage::decode(&data) else {
+                return Ending::OnPurpose;
             };
             match message {
                 HostMessage::Frame(frame) => {
-                    if screen::apply(&mut image, &frame).is_err() {
-                        break;
+                    if screen::apply(image, &frame).is_err() {
+                        return Ending::OnPurpose;
                     }
                     if let Ok(mut shared) = SCREEN.lock() {
                         *shared = Some(image.clone());
@@ -330,7 +495,7 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
                     post(WM_STATUS);
                 }
                 HostMessage::Audio(packet) => {
-                    if let (Some(player), true) = (&speakers, SOUND_ON.load(Ordering::Relaxed)) {
+                    if let (Some(player), true) = (speakers, SOUND_ON.load(Ordering::Relaxed)) {
                         player.push(&packet);
                     }
                 }
@@ -350,22 +515,73 @@ fn run(hub: &str, id_text: &str) -> Result<()> {
                     }
                 }
                 HostMessage::Answer(_) => {}
+                HostMessage::Ended => return Ending::OnPurpose,
             }
         }
-        // SAFETY: as above.
-        unsafe { PostMessageW(target as HWND, WM_ENDED, 0, 0) };
-    });
+    }
+}
 
-    // SAFETY: standard message loop on the thread that created the window.
-    unsafe {
-        let mut message: MSG = std::mem::zeroed();
-        while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
-            DispatchMessageW(&message);
+fn show_status(text: String, post: &dyn Fn(u32)) {
+    set_status(text);
+    post(WM_STATUS);
+}
+
+/// Get a new connection after the old one was lost, retrying with growing pauses until
+/// it works. `None` if the window was closed meanwhile, or if the host answered that the
+/// session was ended on purpose there (the goodbye itself got lost on the way). Runs on the one receiving
+/// thread, so there is never more than one attempt at a time.
+fn reconnect(
+    hub: &str,
+    id: u32,
+    psk: &[u8; 32],
+    identity: &harbor_crypto::Identity,
+    post: &dyn Fn(u32),
+) -> Option<channel::Receiver> {
+    drop_link();
+    show_status(LOST_TEXT.into(), post);
+    let mut attempt = 0u32;
+    loop {
+        let wait = retry_delay(attempt);
+        let until = std::time::Instant::now() + wait;
+        while std::time::Instant::now() < until {
+            if CLOSING.load(Ordering::SeqCst) {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        if CLOSING.load(Ordering::SeqCst) {
+            return None;
+        }
+        match connect(hub, id, psk, identity, channel::Attempt::Automatic, &|_| {}) {
+            Ok(connection) => {
+                // The host starts every session with sound on and all monitors; restore
+                // what this person had chosen.
+                if !SOUND_ON.load(Ordering::Relaxed) {
+                    let message = ViewerMessage::WantSound(false);
+                    let _ = connection.sender.send(message.lane(), message.encode());
+                }
+                let monitor = MONITOR_CHOICE.load(Ordering::Relaxed);
+                if monitor != 0 {
+                    let message = ViewerMessage::SelectMonitor(monitor);
+                    let _ = connection.sender.send(message.lane(), message.encode());
+                }
+                let receiver = install(connection);
+                show_status("Reconnected.".into(), post);
+                return Some(receiver);
+            }
+            Err(error) if error.is::<EndedByHost>() => return None,
+            Err(error) => {
+                attempt += 1;
+                show_status(
+                    format!(
+                        "{LOST_TEXT} (attempt {attempt} failed: {error:#}; trying again in {} s)",
+                        retry_delay(attempt).as_secs()
+                    ),
+                    post,
+                );
+            }
         }
     }
-    channel::close(&closer);
-    let _ = hub;
-    Ok(())
 }
 
 fn create_window(title_text: &str) -> Result<HWND> {
@@ -700,7 +916,7 @@ fn show_file_status(text: String) {
 }
 
 /// Send `path` to the host, asking first. Runs on its own thread; `send_message` and
-/// `LINK_SENDER` are used directly since nothing here needs the main message loop.
+/// the current link are used directly since nothing here needs the main message loop.
 fn send_file(path: PathBuf) {
     if FILE_SENDING.swap(true, Ordering::SeqCst) {
         show_file_status("Already sending a file: wait for it to finish first.".into());
@@ -747,7 +963,8 @@ fn send_file_inner(path: &std::path::Path) -> Result<()> {
         }
     }
 
-    let sender = LINK_SENDER.get().ok_or_else(|| anyhow!("not connected"))?;
+    let generation = LINK_GENERATION.load(Ordering::SeqCst);
+    let sender = current_link().ok_or_else(|| anyhow!("not connected"))?;
     let mut file = fs::File::open(path).context("cannot open the file")?;
     let mut buffer = vec![0u8; FILE_CHUNK_SIZE];
     let mut sent = 0u64;
@@ -758,8 +975,16 @@ fn send_file_inner(path: &std::path::Path) -> Result<()> {
             break;
         }
         while sender.stats().queued_bulk > FILE_BACKLOG_LIMIT {
+            ensure!(
+                LINK_GENERATION.load(Ordering::SeqCst) == generation,
+                "the connection was interrupted"
+            );
             thread::sleep(Duration::from_millis(20));
         }
+        ensure!(
+            LINK_GENERATION.load(Ordering::SeqCst) == generation,
+            "the connection was interrupted"
+        );
         send_message(ViewerMessage::FileChunk(buffer[..read].to_vec()));
         sent += read as u64;
         if last_shown.elapsed() > Duration::from_millis(250) {
@@ -956,9 +1181,15 @@ unsafe extern "system" fn window_proc(
             SetFocus(window);
         }
         WM_STATUS => {
+            let mut lost = false;
             if let (Some((_, status)), Ok(text)) = (TOOLBAR.get(), STATUS.lock()) {
+                lost = text.starts_with(LOST_TEXT);
                 let text = wide(&text);
                 SetWindowTextW(*status as HWND, text.as_ptr());
+            }
+            // Even in full screen, where the strip hides itself, say why nothing moves.
+            if lost {
+                show_toolbar(true);
             }
         }
         WM_CURSOR_MOVED => {
@@ -1101,7 +1332,10 @@ unsafe extern "system" fn window_proc(
             }
         }
         KILL_FOCUS => forward(Input::ReleaseAll),
-        WM_DESTROY => PostQuitMessage(0),
+        WM_DESTROY => {
+            CLOSING.store(true, Ordering::SeqCst);
+            PostQuitMessage(0);
+        }
         _ => return DefWindowProcW(window, message, wparam, lparam),
     }
     0
@@ -1132,5 +1366,94 @@ mod tests {
         assert_eq!(fit(1920, 1000, 1366, 768), (277, 116, 1366, 768));
         // Twice as large still fits: whole 2x.
         assert_eq!(fit(3840, 2160, 1600, 900), (320, 180, 3200, 1800));
+    }
+
+    /// A host and viewer channel over a local connection, the host side ready to send.
+    fn linked() -> (channel::Sender, channel::Receiver, channel::Receiver) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            channel::host_handshake(stream, &harbor_crypto::Identity::generate(), &[4; 32]).unwrap()
+        });
+        let (_tx, viewer_rx) = channel::viewer_handshake(
+            std::net::TcpStream::connect(address).unwrap(),
+            &harbor_crypto::Identity::generate(),
+            &[4; 32],
+        )
+        .unwrap();
+        let (host_tx, host_rx, _) = host.join().unwrap();
+        (host_tx, host_rx, viewer_rx)
+    }
+
+    fn send(sender: &channel::Sender, message: HostMessage) {
+        sender.send(message.lane(), message.encode()).unwrap();
+    }
+
+    #[test]
+    fn reconnect_waits_grow_and_level_off() {
+        let waits: Vec<u64> = (0..8).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(retry_delay(u32::MAX), RECONNECT_MAX_WAIT);
+    }
+
+    /// The host's heartbeat is once a second; the limit must ride out TCP's ~9.5 s resend
+    /// wait on a lossy uplink while still catching a dead link far sooner than the old
+    /// 20 s. The viewer's own pings must also arrive well inside the host's limit.
+    #[test]
+    fn silence_limit_is_far_above_the_heartbeat() {
+        assert!(HOST_SILENCE_LIMIT > Duration::from_secs(10));
+        assert!(HOST_SILENCE_LIMIT <= Duration::from_secs(15));
+        assert!(KEEPALIVE * 3 <= HOST_SILENCE_LIMIT);
+        assert!(KEEPALIVE * 5 <= crate::host::VIEWER_SILENCE_LIMIT);
+    }
+
+    /// A host that stops sending (the frozen-screen failure) is noticed and counts as a
+    /// lost connection, so the viewer reconnects.
+    #[test]
+    fn a_silent_host_is_a_lost_connection() {
+        let (host_tx, _host_rx, mut viewer_rx) = linked();
+        viewer_rx
+            .set_idle_timeout(Some(Duration::from_millis(600)))
+            .unwrap();
+        send(
+            &host_tx,
+            HostMessage::Stats {
+                kbps: 1,
+                rtt_ms: 1,
+                level: 0,
+            },
+        );
+        let started = std::time::Instant::now();
+        let ending = pump(&mut viewer_rx, &mut Image::default(), None, &|_| {});
+        assert_eq!(ending, Ending::Lost);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// The emergency hotkey's goodbye means: do not reconnect.
+    #[test]
+    fn a_goodbye_means_do_not_reconnect() {
+        let (host_tx, _host_rx, mut viewer_rx) = linked();
+        send(
+            &host_tx,
+            HostMessage::Stats {
+                kbps: 1,
+                rtt_ms: 1,
+                level: 0,
+            },
+        );
+        send(&host_tx, HostMessage::Ended);
+        let ending = pump(&mut viewer_rx, &mut Image::default(), None, &|_| {});
+        assert_eq!(ending, Ending::OnPurpose);
+    }
+
+    /// A connection that just closes without a goodbye (for example the host noticing
+    /// the dead link first and hanging up) is treated as lost, so the viewer comes back.
+    #[test]
+    fn a_close_without_goodbye_is_a_lost_connection() {
+        let (host_tx, _host_rx, mut viewer_rx) = linked();
+        host_tx.shutdown();
+        let ending = pump(&mut viewer_rx, &mut Image::default(), None, &|_| {});
+        assert_eq!(ending, Ending::Lost);
     }
 }

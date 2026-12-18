@@ -36,11 +36,11 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64},
     UI::{
         Input::KeyboardAndMouse::{
-            RegisterHotKey, SendInput, UnregisterHotKey, INPUT, INPUT_0, INPUT_KEYBOARD,
-            INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
-            MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-            MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-            MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+            GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
+            MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+            MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+            MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
         },
         WindowsAndMessaging::*,
     },
@@ -69,20 +69,34 @@ static LAST_REMOTE_INPUT: AtomicU64 = AtomicU64::new(0);
 const MAX_FAILURES: u32 = 5;
 /// How long new connections are refused after too many wrong passwords.
 const LOCKOUT_MS: u64 = 60 * 1000;
-/// Posted to the monitor window to apply a changed hotkey on its own thread.
-const WM_APPLY_HOTKEY: u32 = WM_APP + 30;
+/// Posted to the monitor window by the keyboard hook when the person at this computer
+/// presses the emergency combination; the disconnect itself runs there, not in the hook,
+/// which must return quickly.
+const WM_EMERGENCY: u32 = WM_APP + 31;
 /// How long a connected viewer may go without doing anything real (mouse, keyboard,
 /// clipboard, a file...) before this computer disconnects it on its own. The keepalive
 /// ping the viewer sends while otherwise idle does not count.
 const IDLE_SESSION_TIMEOUT_MS: u64 = 20 * 60 * 1000;
-const HOTKEY_ID: i32 = 1;
+/// A healthy viewer sends something at least every two seconds (its keepalive ping), so
+/// this long with nothing at all from it means the network path toward this computer is
+/// gone. Not ten: viewers of the previous release ping only every ten seconds, and they
+/// must not be cut off while simply idle.
+pub(crate) const VIEWER_SILENCE_LIMIT: Duration = Duration::from_secs(12);
+/// How long screen data may wait for the viewer's acknowledgement, with nothing new
+/// acknowledged at all, before the connection counts as stuck. A working connection
+/// acknowledges every round trip (well under a second, even congested); this long with
+/// nothing means TCP is resending into a path that stopped delivering, and ending the
+/// connection lets the viewer reconnect on a fresh one instead of watching a frozen
+/// picture. Not shorter: on lossy uplinks TCP's own resend waits (doubling each time)
+/// often reach about 9.5 s and then recover by themselves -- measured most often on fresh
+/// connections sending their first full screen. Cutting those off at 5 s turned each one
+/// into a reconnect, which in turn started a fresh connection that stalled again.
+const STUCK_LIMIT: Duration = Duration::from_secs(12);
+/// After telling a viewer the session is over on purpose, how long to wait for it to hang
+/// up before closing from this side anyway.
+const GOODBYE_GRACE: Duration = Duration::from_secs(3);
 
 static LAST_LOCAL_INPUT: AtomicU64 = AtomicU64::new(0);
-/// When a key injected on behalf of the remote viewer last went in (GetTickCount64 ms).
-/// The emergency hotkey belongs to the person at this computer alone, so a hotkey firing
-/// on our own injected keystroke (a viewer typing Ctrl+O into some remote program) is
-/// ignored.
-static LAST_INJECTED_KEY: AtomicU64 = AtomicU64::new(0);
 /// Whether [`session_monitor`]'s hooks are installed; a session may only start once this
 /// is true, since without them remote input could never be overridden locally.
 static MONITOR_READY: AtomicBool = AtomicBool::new(false);
@@ -91,8 +105,25 @@ static MONITOR_READY: AtomicBool = AtomicBool::new(false);
 struct SessionEntry {
     id: u64,
     over: Arc<AtomicBool>,
+    /// Set when this computer ends the session on purpose, so the viewer is told
+    /// ([`HostMessage::Ended`]) not to reconnect by itself.
+    farewell: Arc<AtomicBool>,
+    /// The viewer's key, so a reconnect from the same viewer can retire its dead session.
+    viewer: [u8; 32],
     /// `None` only in tests that do not open a real connection.
     sender: Option<Sender>,
+}
+
+impl SessionEntry {
+    /// End this session deliberately: tell the viewer first, then stop it. The capture
+    /// loop flushes the message out before the connection closes.
+    fn end_on_purpose(&self) {
+        if let Some(sender) = &self.sender {
+            let _ = post(sender, HostMessage::Ended);
+        }
+        self.farewell.store(true, Ordering::SeqCst);
+        self.over.store(true, Ordering::SeqCst);
+    }
 }
 
 static SESSIONS: Mutex<Vec<SessionEntry>> = Mutex::new(Vec::new());
@@ -101,8 +132,6 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static LOCKED_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// The hidden monitor window, so the hotkey can be re-registered on its thread.
 static MONITOR_WINDOW: AtomicIsize = AtomicIsize::new(0);
-/// Whether the current hotkey could be registered (another program may hold it).
-static HOTKEY_OK: AtomicBool = AtomicBool::new(false);
 
 fn now_ms() -> u64 {
     // SAFETY: no preconditions.
@@ -115,19 +144,58 @@ fn now_ms() -> u64 {
 /// only the one named here is ever allowed to move it.
 static CONTROLLER: Mutex<Option<u64>> = Mutex::new(None);
 
-/// Ends every current session from outside this module.
-pub fn request_disconnect() {
-    for entry in SESSIONS.lock().unwrap().iter() {
-        entry.over.store(true, Ordering::SeqCst);
+/// Viewers whose session this computer ended on purpose (the emergency hotkey, the
+/// Disconnect button, the idle limit). Until someone at such a viewer clicks Connect
+/// again, that viewer is not let back in by an automatic reconnect: its goodbye may have
+/// been lost on a stalled network, and it must not slip back in on its own.
+static ENDED_ON_PURPOSE: Mutex<Vec<[u8; 32]>> = Mutex::new(Vec::new());
+
+fn remember_deliberate_end(viewer: &[u8; 32]) {
+    let mut ended = ENDED_ON_PURPOSE.lock().unwrap();
+    if !ended.contains(viewer) {
+        ended.push(*viewer);
     }
 }
 
-/// The emergency hotkey (Ctrl+O, pressed at this computer's own keyboard): end every
-/// active session at once. Each session
-/// ending stops its screen streaming and its remote mouse and keyboard, and closes its
-/// connection. This computer keeps running and stays registered, but nothing reconnects on
-/// its own: a viewer (authorized or not) only comes back when someone clicks Connect again,
-/// because the viewer never reconnects by itself. Nothing is shown on screen afterwards.
+/// Whether a viewer connecting with `attempt` may proceed. A manual connect always may
+/// (and lifts the block); an automatic reconnect may not after a deliberate end.
+fn may_connect(viewer: &[u8; 32], attempt: channel::Attempt) -> bool {
+    let mut ended = ENDED_ON_PURPOSE.lock().unwrap();
+    match attempt {
+        channel::Attempt::Manual => {
+            ended.retain(|known| known != viewer);
+            true
+        }
+        channel::Attempt::Automatic => !ended.contains(viewer),
+    }
+}
+
+/// Ends every current session from outside this module.
+pub fn request_disconnect() {
+    for entry in SESSIONS.lock().unwrap().iter() {
+        remember_deliberate_end(&entry.viewer);
+        entry.end_on_purpose();
+    }
+}
+
+/// A viewer reconnecting after its network dropped: its old session may still be waiting
+/// out [`VIEWER_SILENCE_LIMIT`]. End it now, so the same viewer never has two sessions.
+fn retire_sessions_of(viewer: &[u8; 32]) {
+    for entry in SESSIONS.lock().unwrap().iter() {
+        if entry.viewer == *viewer {
+            entry.end_on_purpose();
+        }
+    }
+}
+
+/// The emergency hotkey (Ctrl+Shift+F12, pressed on this computer's own keyboard; see
+/// [`EmergencyKeys`]): end every active session at once. Each session ending stops its
+/// screen streaming and its remote mouse and keyboard, and closes its connection. This
+/// computer keeps running and stays registered, but nothing reconnects on its own: each
+/// viewer is told the session was ended on purpose, and one that tries to reconnect by
+/// itself anyway (its goodbye lost on a bad network) is turned away. A viewer (authorized
+/// or not) only comes back when someone there clicks Connect again. Nothing is shown on
+/// screen afterwards.
 pub fn emergency_disconnect() {
     request_disconnect();
     let _ = store::log_emergency();
@@ -138,30 +206,96 @@ fn is_locked_out() -> bool {
     now_ms() < LOCKED_UNTIL.load(Ordering::SeqCst)
 }
 
-/// Re-register the emergency hotkey from the saved setting. Returns whether Windows
-/// accepted it; another program may already hold the same combination.
-pub fn apply_hotkey() -> bool {
-    let window = MONITOR_WINDOW.load(Ordering::SeqCst);
-    if window == 0 {
-        return false;
-    }
-    // SAFETY: sending to a live window handle; the monitor thread handles the message
-    // synchronously, so HOTKEY_OK is current when this returns.
-    unsafe { SendMessageW(window as HWND, WM_APPLY_HOTKEY, 0, 0) };
-    HOTKEY_OK.load(Ordering::SeqCst)
+/// What the keyboard hook does with one key event.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAction {
+    /// Let it through untouched: every key but the emergency combination.
+    Pass,
+    /// The emergency combination was just pressed: end every session, and keep the F12
+    /// from reaching whatever program has focus.
+    Fire,
+    /// The rest of that F12 press (repeats and release): kept back as well.
+    Swallow,
 }
 
-/// Registers the saved hotkey on the monitor window, replacing whatever was registered.
+const VK_F12: u32 = 0x7B;
+
+/// Recognises the emergency combination, Ctrl+Shift+F12, pressed on this computer's own
+/// keyboard -- and nothing else.
 ///
-/// # Safety
-/// Must run on the thread that owns `window`.
-unsafe fn register_hotkey(window: HWND) {
-    let hotkey = store::hotkey();
-    UnregisterHotKey(window, HOTKEY_ID);
-    // MOD_NOREPEAT (0x4000): holding the keys down fires once, not over and over.
-    let ok = RegisterHotKey(window, HOTKEY_ID, hotkey.modifiers | 0x4000, hotkey.key) != 0;
-    HOTKEY_OK.store(ok, Ordering::SeqCst);
+/// Windows marks every key that software typed (including everything a viewer types,
+/// which this computer injects with `SendInput`) as injected. Only events without that
+/// mark move the state here, so the combination counts only when all three keys are
+/// physically held: a viewer typing Ctrl+Shift+F12 just passes it to the program in
+/// front, like any other key. No system-wide hotkey is registered, so no other
+/// combination (Ctrl+O included) is ever taken away from other programs.
+#[derive(Debug, Default)]
+struct EmergencyKeys {
+    left_ctrl: bool,
+    right_ctrl: bool,
+    left_shift: bool,
+    right_shift: bool,
+    alt: [bool; 2],
+    win: [bool; 2],
+    /// An F12 press that fired is being held back until it is released.
+    holding_f12: bool,
 }
+
+impl EmergencyKeys {
+    /// `os_agrees`: whether Windows itself reports Ctrl and Shift as down right now. A
+    /// second opinion, so a release this hook never saw (the secure desktop of
+    /// Ctrl+Alt+Del, for one) cannot leave a modifier stuck "down" here.
+    fn on_key(
+        &mut self,
+        vk: u32,
+        down: bool,
+        injected: bool,
+        os_agrees: impl Fn() -> bool,
+    ) -> KeyAction {
+        if injected {
+            return KeyAction::Pass;
+        }
+        match vk {
+            0xA2 => self.left_ctrl = down,
+            0xA3 => self.right_ctrl = down,
+            0xA0 => self.left_shift = down,
+            0xA1 => self.right_shift = down,
+            0xA4 => self.alt[0] = down,
+            0xA5 => self.alt[1] = down,
+            0x5B => self.win[0] = down,
+            0x5C => self.win[1] = down,
+            VK_F12 if down => {
+                if self.holding_f12 {
+                    return KeyAction::Swallow;
+                }
+                let combination = (self.left_ctrl || self.right_ctrl)
+                    && (self.left_shift || self.right_shift)
+                    && !self.alt.contains(&true)
+                    && !self.win.contains(&true);
+                if combination && os_agrees() {
+                    self.holding_f12 = true;
+                    return KeyAction::Fire;
+                }
+            }
+            VK_F12 if self.holding_f12 => {
+                self.holding_f12 = false;
+                return KeyAction::Swallow;
+            }
+            _ => {}
+        }
+        KeyAction::Pass
+    }
+}
+
+static EMERGENCY_KEYS: Mutex<EmergencyKeys> = Mutex::new(EmergencyKeys {
+    left_ctrl: false,
+    right_ctrl: false,
+    left_shift: false,
+    right_shift: false,
+    alt: [false; 2],
+    win: [false; 2],
+    holding_f12: false,
+});
 
 /// Send clipboard text just copied at this computer to every connected viewer.
 fn broadcast_clipboard(text: String) {
@@ -255,6 +389,8 @@ fn spawn_handler(
         let Ok(stream) = client::accept(&hub, &incoming.ticket) else {
             return;
         };
+        // Lets Windows itself notice if this connection's network path dies while quiet.
+        let _ = crate::net::keepalive(&stream);
         let outcome = handle(&shared, stream, &identity, id, &incoming);
         match outcome {
             Ok(()) => {}
@@ -277,7 +413,9 @@ fn handle(
     let password = shared.snapshot().password;
     let psk = password::psk(id, &password)?;
     let watcher = stream.try_clone()?;
-    let (sender, receiver, viewer_key) = match channel::host_handshake(stream, identity, &psk) {
+    let (sender, receiver, viewer_key, attempt) = match channel::host_handshake_attempt(
+        stream, identity, &psk,
+    ) {
         Ok(channel) => channel,
         Err(_) => {
             let failures = FAILURES.fetch_add(1, Ordering::SeqCst) + 1;
@@ -300,6 +438,21 @@ fn handle(
         }
     };
     FAILURES.store(0, Ordering::SeqCst);
+    // A viewer reconnecting by itself after this computer ended its session on purpose:
+    // tell it (again) that the session is over, so it stops trying. Quietly, like the
+    // emergency disconnect itself; clicking Connect over there still works.
+    if !may_connect(&viewer_key, attempt) {
+        let _ = post(&sender, HostMessage::Ended);
+        flush(&sender);
+        // Let the viewer hang up first (it does as soon as the goodbye arrives); closing
+        // from here with its data unread would reset the connection and could lose the
+        // goodbye on the way.
+        let mut receiver = receiver;
+        let _ = receiver.set_idle_timeout(Some(GOODBYE_GRACE));
+        while receiver.receive().is_ok() {}
+        channel::close(&watcher);
+        return Ok(());
+    }
     let peer = incoming.viewer_ip_text();
     // The password alone is not enough: a viewer this computer has never approved is asked
     // about, and approving it once remembers its key so it is not asked about again.
@@ -316,14 +469,12 @@ fn handle(
         }
     }
     shared.update(|v| v.notice.clear());
-    // A healthy viewer sends something at least every ten seconds (its keepalive ping),
-    // so only a FULL 45 seconds of silence ends the session: a short network hiccup just
-    // delivers the queued pings late and nothing happens. Without this, a session whose
-    // network truly vanished lingers for many minutes, wasting the link on frames nobody
-    // receives.
-    let _ = watcher.set_read_timeout(Some(Duration::from_secs(45)));
+    // Without this, a session whose network silently vanished waits forever: the screen
+    // freezes and the viewer's mouse and keyboard stop. The limit must go on the socket
+    // the receiver reads -- set on a cloned handle, Windows ignores it.
+    receiver.set_idle_timeout(Some(VIEWER_SILENCE_LIMIT))?;
     let started = Instant::now();
-    let outcome = session(sender, receiver, watcher);
+    let outcome = session(sender, receiver, watcher, viewer_key);
     let _ = store::log_session(&peer, started.elapsed().as_secs() / 60);
     outcome
 }
@@ -452,18 +603,23 @@ fn flush(sender: &Sender) {
     }
 }
 
-fn session(sender: Sender, receiver: Receiver, stream: TcpStream) -> Result<()> {
+fn session(sender: Sender, receiver: Receiver, stream: TcpStream, viewer: [u8; 32]) -> Result<()> {
     // 1 ms timer resolution for the session, so the short capture tick is real
     // (Windows otherwise rounds sleeps up to about 16 ms).
     // SAFETY: paired with timeEndPeriod below.
     unsafe { windows_sys::Win32::Media::timeBeginPeriod(1) };
-    let result = session_inner(sender, receiver, stream);
+    let result = session_inner(sender, receiver, stream, viewer);
     // SAFETY: matches the call above.
     unsafe { windows_sys::Win32::Media::timeEndPeriod(1) };
     result
 }
 
-fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream) -> Result<()> {
+fn session_inner(
+    sender: Sender,
+    receiver: Receiver,
+    stream: TcpStream,
+    viewer: [u8; 32],
+) -> Result<()> {
     // No local-priority guard, no session: without it a remote click could never be
     // overridden by the person actually sitting at this computer.
     if !MONITOR_READY.load(Ordering::SeqCst) {
@@ -474,9 +630,13 @@ fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream) -> Resul
     }
     let id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
     let over = Arc::new(AtomicBool::new(false));
+    let farewell = Arc::new(AtomicBool::new(false));
+    retire_sessions_of(&viewer);
     SESSIONS.lock().unwrap().push(SessionEntry {
         id,
         over: over.clone(),
+        farewell: farewell.clone(),
+        viewer,
         sender: Some(sender.clone()),
     });
     // The newest connection always takes the mouse and keyboard. Whoever just typed the
@@ -484,7 +644,7 @@ fn session_inner(sender: Sender, receiver: Receiver, stream: TcpStream) -> Resul
     // network drop the dead session lingers here for a while, and the reconnect must not
     // sit watching with its input ignored until that corpse times out.
     *CONTROLLER.lock().unwrap() = Some(id);
-    let result = session_body(&sender, receiver, &stream, &over, id);
+    let result = session_body(&sender, receiver, &stream, &over, &farewell, id, &viewer);
     over.store(true, Ordering::SeqCst);
     SESSIONS.lock().unwrap().retain(|entry| entry.id != id);
     // Someone has to be handed control when the person holding it leaves, otherwise it
@@ -502,7 +662,9 @@ fn session_body(
     mut receiver: Receiver,
     stream: &TcpStream,
     over: &Arc<AtomicBool>,
+    farewell: &Arc<AtomicBool>,
     id: u64,
+    viewer: &[u8; 32],
 ) -> Result<()> {
     post(sender, HostMessage::Answer(true))?;
     let monitor_list = screen::monitors();
@@ -524,6 +686,7 @@ fn session_body(
     let input_stream = stream.try_clone()?;
     let input_sender = sender.clone();
     let input_over = over.clone();
+    let input_farewell = farewell.clone();
     // Which of this viewer's monitors to capture: a per-session choice, since each
     // viewer has its own capture loop and may want to look at a different one.
     let monitor_choice = Arc::new(AtomicU8::new(0));
@@ -544,7 +707,11 @@ fn session_body(
             &input_activity,
         );
         input_over.store(true, Ordering::SeqCst);
-        channel::close(&input_stream);
+        // On a deliberate end the capture loop is still flushing the goodbye; it closes
+        // the connection itself once that is out.
+        if !input_farewell.load(Ordering::SeqCst) {
+            channel::close(&input_stream);
+        }
         result
     });
     let cursor_sender = sender.clone();
@@ -555,16 +722,32 @@ fn session_body(
         sender,
         &drawn,
         over,
+        farewell,
+        viewer,
         &monitor_list,
         &monitor_choice,
         &activity,
     );
     over.store(true, Ordering::SeqCst);
+    if matches!(result, Ok(CaptureEnd::Stuck)) {
+        // A polite close would wait behind the stuck data; a reset reaches the hub at
+        // once, so the viewer learns now and reconnects on a fresh connection.
+        let _ = crate::net::reset_on_close(stream);
+    } else if farewell.load(Ordering::SeqCst) {
+        // Let the viewer hang up first. Closing from this side while the goodbye is still
+        // in flight lets the hub reset the viewer's connection, which throws the goodbye
+        // away -- and a viewer that never got it reconnects by itself. The viewer closes
+        // as soon as the goodbye arrives, which ends the input thread here.
+        let waiting = Instant::now();
+        while !input.is_finished() && waiting.elapsed() < GOODBYE_GRACE {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
     sender.shutdown();
     channel::close(stream);
     let _ = input.join();
     let _ = cursor.join();
-    result
+    result.map(|_| ())
 }
 
 /// Screen quality steps, best first: JPEG quality and scale (percent of full size).
@@ -663,14 +846,27 @@ impl Pace {
     }
 }
 
+/// Why [`capture_loop`] stopped.
+#[derive(Debug, PartialEq, Eq)]
+enum CaptureEnd {
+    /// The session is over (or ended itself after the idle limit).
+    Over,
+    /// The connection stopped delivering ([`STUCK_LIMIT`]): drop it, so the viewer
+    /// reconnects on a fresh one.
+    Stuck,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn capture_loop(
     sender: &Sender,
     drawn: &AtomicU64,
     over: &AtomicBool,
+    farewell: &AtomicBool,
+    viewer: &[u8; 32],
     monitors: &[screen::Monitor],
     choice: &AtomicU8,
     activity: &AtomicU64,
-) -> Result<()> {
+) -> Result<CaptureEnd> {
     let mut previous: Option<screen::Image> = None;
     let mut sent = 0u64;
     let mut pace = Pace::new();
@@ -688,12 +884,19 @@ fn capture_loop(
                 sender,
                 HostMessage::Notice("Disconnected: no activity for a while.".into()),
             );
-            flush(sender);
+            // Deliberate, so the viewer must not reconnect by itself -- and is not let
+            // back in if it tries anyway because the goodbye got lost.
+            let _ = post(sender, HostMessage::Ended);
+            remember_deliberate_end(viewer);
+            farewell.store(true, Ordering::SeqCst);
             break;
         }
         let busy = now.saturating_sub(LAST_REMOTE_INPUT.load(Ordering::Relaxed)) < BUSY_FOR_MS;
         thread::sleep(if busy { BUSY_TICK } else { IDLE_TICK });
         let stats = sender.stats();
+        if stats.ack_wait >= STUCK_LIMIT {
+            return Ok(CaptureEnd::Stuck);
+        }
         let moving = last_change.elapsed() < Duration::from_millis(500);
         // A level change needs no repaint of its own: tiles that keep changing pick up
         // the new quality by themselves, and the sharpening repaints whatever goes still.
@@ -807,7 +1010,12 @@ fn capture_loop(
         }
         previous = Some(now);
     }
-    Ok(())
+    if farewell.load(Ordering::SeqCst) {
+        // The goodbye was queued by whoever ended the session; let it leave before the
+        // connection closes.
+        flush(sender);
+    }
+    Ok(CaptureEnd::Over)
 }
 
 /// Sends the pointer position and shape on their own, about 60 times a second, so the
@@ -1057,8 +1265,11 @@ fn input_loop(
                 continue;
             }
         };
+        // Once the session is over nothing more is acted on, but reading goes on until the
+        // viewer hangs up (or this side closes), so a goodbye is never cut off.
         if over.load(Ordering::SeqCst) {
-            break Ok(());
+            held.release();
+            continue;
         }
         if matches!(input, Input::FrameDone) {
             drawn.fetch_add(1, Ordering::SeqCst);
@@ -1168,8 +1379,6 @@ fn send_button(button: u8, down: bool) {
 }
 
 fn send_key(scan: u16, extended: bool, down: bool) {
-    // SAFETY: no preconditions.
-    LAST_INJECTED_KEY.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
     let mut flags = KEYEVENTF_SCANCODE;
     if extended {
         flags |= KEYEVENTF_EXTENDEDKEY;
@@ -1205,8 +1414,28 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let event = &*(lparam as *const KBDLLHOOKSTRUCT);
-        if event.flags & LLKHF_INJECTED == 0 {
+        let injected = event.flags & LLKHF_INJECTED != 0;
+        if !injected {
             LAST_LOCAL_INPUT.store(GetTickCount64(), Ordering::SeqCst);
+        }
+        let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        // High bit set: the key is down right now, as far as Windows is concerned.
+        let os_agrees = || GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0x10) < 0;
+        let action = EMERGENCY_KEYS.lock().map_or(KeyAction::Pass, |mut keys| {
+            keys.on_key(event.vkCode, down, injected, os_agrees)
+        });
+        match action {
+            KeyAction::Pass => {}
+            KeyAction::Fire => {
+                PostMessageW(
+                    MONITOR_WINDOW.load(Ordering::SeqCst) as HWND,
+                    WM_EMERGENCY,
+                    0,
+                    0,
+                );
+                return 1;
+            }
+            KeyAction::Swallow => return 1,
         }
     }
     CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
@@ -1214,8 +1443,8 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 
 /// Watches this computer's own mouse and keyboard, for the whole time Sky Bridge runs, so
 /// remote input can be overridden the moment a local person touches either one, and
-/// listens for Ctrl+Alt+F12 as a way to end every current session without touching the
-/// main window. It has no window of its own: the main window is the visible part of a
+/// listens for Ctrl+Shift+F12 on the real keyboard as a way to end every current session
+/// without touching the main window. It has no window of its own: the main window is the visible part of a
 /// session (see [`crate::ui`]), and its own "A remote session is active" status, shown
 /// there as soon as anyone connects, is the identifiable indicator; the Disconnect
 /// control there is how it is ended by hand. Not tied to any one session: several
@@ -1250,7 +1479,6 @@ fn session_monitor(ready: mpsc::Sender<bool>) {
             return;
         }
         MONITOR_WINDOW.store(window as isize, Ordering::SeqCst);
-        register_hotkey(window);
         crate::clipboard::watch(window);
         let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0);
         let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0);
@@ -1273,21 +1501,8 @@ unsafe extern "system" fn monitor_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_HOTKEY => {
-            // Only the person at this computer may fire it: a hotkey arriving right on
-            // the heels of a key we injected for the viewer is the viewer typing, not
-            // the owner pressing the emergency combination at the real keyboard.
-            // SAFETY: no preconditions.
-            let just_injected = unsafe { GetTickCount64() }
-                .saturating_sub(LAST_INJECTED_KEY.load(Ordering::Relaxed))
-                < 150;
-            if !just_injected {
-                emergency_disconnect();
-            }
-            0
-        }
-        WM_APPLY_HOTKEY => {
-            register_hotkey(window);
+        WM_EMERGENCY => {
+            emergency_disconnect();
             0
         }
         WM_CLIPBOARDUPDATE => {
@@ -1325,9 +1540,15 @@ mod tests {
     }
 
     fn entry(id: u64, over: &Arc<AtomicBool>) -> SessionEntry {
+        keyed_entry(id, over, [0; 32])
+    }
+
+    fn keyed_entry(id: u64, over: &Arc<AtomicBool>, viewer: [u8; 32]) -> SessionEntry {
         SessionEntry {
             id,
             over: over.clone(),
+            farewell: Arc::new(AtomicBool::new(false)),
+            viewer,
             sender: None,
         }
     }
@@ -1350,22 +1571,375 @@ mod tests {
         SESSIONS.lock().unwrap().clear();
     }
 
-    /// The emergency hotkey ends every active session. It imposes no lasting block: a
-    /// viewer comes back only by clicking Connect again, which this cannot simulate, so
-    /// the test checks the disconnect itself.
+    /// Deliberate ends (the hotkey, Disconnect) are marked as such, so the viewer is told
+    /// not to reconnect by itself.
     #[test]
-    fn hotkey_ends_every_session() {
+    fn deliberate_disconnects_tell_the_viewer_not_to_reconnect() {
+        let _guard = exclusive();
+        let over = Arc::new(AtomicBool::new(false));
+        let session = entry(1, &over);
+        let farewell = session.farewell.clone();
+        SESSIONS.lock().unwrap().push(session);
+        request_disconnect();
+        assert!(over.load(Ordering::SeqCst));
+        assert!(farewell.load(Ordering::SeqCst));
+        SESSIONS.lock().unwrap().clear();
+    }
+
+    /// A viewer reconnecting after a network drop retires its own dead session at once,
+    /// so it never has two sessions; other viewers are untouched.
+    #[test]
+    fn a_reconnecting_viewer_replaces_only_its_own_old_session() {
+        let _guard = exclusive();
+        let (mine, theirs) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        SESSIONS.lock().unwrap().extend([
+            keyed_entry(1, &mine, [1; 32]),
+            keyed_entry(2, &theirs, [2; 32]),
+        ]);
+        retire_sessions_of(&[1; 32]);
+        assert!(mine.load(Ordering::SeqCst));
+        assert!(!theirs.load(Ordering::SeqCst));
+        SESSIONS.lock().unwrap().clear();
+    }
+
+    /// The goodbye really reaches the viewer before the connection closes, which is what
+    /// stops it from reconnecting after the emergency hotkey.
+    #[test]
+    fn the_goodbye_arrives_before_the_connection_closes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            channel::host_handshake(stream, &Identity::generate(), &[3; 32]).unwrap()
+        });
+        let (_viewer_tx, mut viewer_rx) = channel::viewer_handshake(
+            TcpStream::connect(address).unwrap(),
+            &Identity::generate(),
+            &[3; 32],
+        )
+        .unwrap();
+        let (sender, _host_rx, _) = host.join().unwrap();
+        let over = Arc::new(AtomicBool::new(false));
+        let mut session = entry(9, &over);
+        session.sender = Some(sender.clone());
+        session.end_on_purpose();
+        // What the capture loop and session_body do on the way out.
+        flush(&sender);
+        sender.shutdown();
+        let (_, data) = viewer_rx.receive().unwrap();
+        assert_eq!(HostMessage::decode(&data).unwrap(), HostMessage::Ended);
+    }
+
+    /// The whole deliberate-end path of a real session: the viewer gets the goodbye, and
+    /// the connection is closed even if the viewer never hangs up by itself.
+    #[test]
+    fn a_deliberate_end_reaches_the_viewer_and_closes_the_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let watcher = stream.try_clone().unwrap();
+            let (sender, receiver, _) =
+                channel::host_handshake(stream, &Identity::generate(), &[3; 32]).unwrap();
+            (sender, receiver, watcher)
+        });
+        let (viewer_tx, mut viewer_rx) = channel::viewer_handshake(
+            TcpStream::connect(address).unwrap(),
+            &Identity::generate(),
+            &[3; 32],
+        )
+        .unwrap();
+        let (sender, receiver, watcher) = host.join().unwrap();
+        let over = Arc::new(AtomicBool::new(false));
+        let farewell = Arc::new(AtomicBool::new(false));
+        let (o, f, s) = (over.clone(), farewell.clone(), sender.clone());
+        let session =
+            thread::spawn(move || session_body(&s, receiver, &watcher, &o, &f, 77, &[0; 32]));
+        // A viewer that keeps talking (pings) and never hangs up on its own.
+        let pinging = viewer_tx.clone();
+        thread::spawn(move || loop {
+            let ping = ViewerMessage::Input(Input::Ping);
+            if pinging.send(ping.lane(), ping.encode()).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        });
+        thread::sleep(Duration::from_millis(800));
+        let mut session_entry = entry(77, &over);
+        session_entry.farewell = farewell.clone();
+        session_entry.sender = Some(sender);
+        let ended_at = Instant::now();
+        session_entry.end_on_purpose();
+        let mut got_goodbye = false;
+        let closed = loop {
+            match viewer_rx.receive() {
+                Ok((_, data)) => {
+                    if HostMessage::decode(&data).ok() == Some(HostMessage::Ended) {
+                        got_goodbye = true;
+                    }
+                }
+                Err(_) => break ended_at.elapsed(),
+            }
+            assert!(
+                ended_at.elapsed() < Duration::from_secs(10),
+                "connection never closed"
+            );
+        };
+        assert!(got_goodbye, "the viewer must get the goodbye");
+        assert!(
+            closed < GOODBYE_GRACE + Duration::from_secs(2),
+            "{closed:?}"
+        );
+        session.join().unwrap().unwrap();
+    }
+
+    /// The emergency message ends every active session (the keyboard hook posts it when
+    /// the combination is pressed on the real keyboard; see the tests below).
+    #[test]
+    fn the_emergency_ends_every_session() {
         let _guard = exclusive();
         let flag = Arc::new(AtomicBool::new(false));
         SESSIONS.lock().unwrap().push(entry(1, &flag));
-        // SAFETY: for WM_HOTKEY, monitor_proc only calls emergency_disconnect(); it does
-        // not touch `window` or `lparam`.
-        unsafe { monitor_proc(ptr::null_mut(), WM_HOTKEY, HOTKEY_ID as usize, 0) };
+        // SAFETY: for WM_EMERGENCY, monitor_proc only calls emergency_disconnect(); it
+        // does not touch `window` or `lparam`.
+        unsafe { monitor_proc(ptr::null_mut(), WM_EMERGENCY, 0, 0) };
         assert!(
             flag.load(Ordering::SeqCst),
             "the hotkey must end every session"
         );
         SESSIONS.lock().unwrap().clear();
+        ENDED_ON_PURPOSE.lock().unwrap().clear();
+    }
+
+    const CTRL: u32 = 0xA2;
+    const RIGHT_CTRL: u32 = 0xA3;
+    const SHIFT: u32 = 0xA0;
+    const RIGHT_SHIFT: u32 = 0xA1;
+    const ALT: u32 = 0xA4;
+    const KEY_O: u32 = 0x4F;
+
+    /// Feeds key events (vk, down, injected) to a fresh detector, Windows agreeing that
+    /// Ctrl and Shift are down; returns what it said about each.
+    fn keys(events: &[(u32, bool, bool)]) -> Vec<KeyAction> {
+        let mut detector = EmergencyKeys::default();
+        events
+            .iter()
+            .map(|&(vk, down, injected)| detector.on_key(vk, down, injected, || true))
+            .collect()
+    }
+
+    #[test]
+    fn ctrl_shift_f12_on_the_real_keyboard_fires_once_per_press() {
+        use KeyAction::*;
+        let actions = keys(&[
+            (CTRL, true, false),
+            (SHIFT, true, false),
+            (VK_F12, true, false),
+            (VK_F12, true, false), // auto-repeat while held
+            (VK_F12, false, false),
+            (VK_F12, true, false), // a second press fires again
+            (VK_F12, false, false),
+        ]);
+        assert_eq!(actions, [Pass, Pass, Fire, Swallow, Swallow, Fire, Swallow]);
+        // Right-hand Ctrl and Shift count the same.
+        let actions = keys(&[
+            (RIGHT_CTRL, true, false),
+            (RIGHT_SHIFT, true, false),
+            (VK_F12, true, false),
+        ]);
+        assert_eq!(actions[2], Fire);
+    }
+
+    /// Anything typed by software -- in particular everything a viewer types, which this
+    /// computer injects -- never fires it, in any mix with real keys, and passes through.
+    #[test]
+    fn injected_keys_never_fire_the_emergency() {
+        use KeyAction::*;
+        let all_injected = keys(&[
+            (CTRL, true, true),
+            (SHIFT, true, true),
+            (VK_F12, true, true),
+        ]);
+        assert_eq!(all_injected, [Pass, Pass, Pass]);
+        let injected_f12 = keys(&[
+            (CTRL, true, false),
+            (SHIFT, true, false),
+            (VK_F12, true, true),
+        ]);
+        assert_eq!(injected_f12[2], Pass);
+        let injected_modifiers = keys(&[
+            (CTRL, true, true),
+            (SHIFT, true, true),
+            (VK_F12, true, false),
+        ]);
+        assert_eq!(injected_modifiers[2], Pass);
+    }
+
+    /// Ctrl+O and every other combination are left alone: only the exact combination
+    /// fires, and nothing else is ever held back.
+    #[test]
+    fn only_the_exact_combination_fires() {
+        use KeyAction::*;
+        assert_eq!(
+            keys(&[(CTRL, true, false), (KEY_O, true, false)]),
+            [Pass, Pass]
+        );
+        assert_eq!(
+            keys(&[
+                (CTRL, true, false),
+                (SHIFT, true, false),
+                (KEY_O, true, false)
+            ]),
+            [Pass, Pass, Pass]
+        );
+        assert_eq!(keys(&[(CTRL, true, false), (VK_F12, true, false)])[1], Pass);
+        assert_eq!(
+            keys(&[(SHIFT, true, false), (VK_F12, true, false)])[1],
+            Pass
+        );
+        assert_eq!(
+            keys(&[(VK_F12, true, false), (VK_F12, false, false)]),
+            [Pass, Pass]
+        );
+        assert_eq!(
+            keys(&[
+                (CTRL, true, false),
+                (SHIFT, true, false),
+                (ALT, true, false),
+                (VK_F12, true, false)
+            ])[3],
+            Pass
+        );
+        // Released modifiers no longer count.
+        assert_eq!(
+            keys(&[
+                (CTRL, true, false),
+                (SHIFT, true, false),
+                (SHIFT, false, false),
+                (VK_F12, true, false)
+            ])[3],
+            Pass
+        );
+    }
+
+    /// A modifier whose release the hook never saw (the secure desktop of Ctrl+Alt+Del,
+    /// say) cannot make a plain F12 fire: Windows' own view must agree.
+    #[test]
+    fn a_missed_release_cannot_fire_it() {
+        let mut detector = EmergencyKeys::default();
+        detector.on_key(CTRL, true, false, || false);
+        detector.on_key(SHIFT, true, false, || false);
+        assert_eq!(
+            detector.on_key(VK_F12, true, false, || false),
+            KeyAction::Pass
+        );
+    }
+
+    /// The real hook, as Windows calls it: an injected Ctrl+Shift+F12 is passed on to the
+    /// next hook (to the program in front) and ends nothing.
+    #[test]
+    fn the_hook_passes_injected_ctrl_shift_f12_on() {
+        let _guard = exclusive();
+        let flag = Arc::new(AtomicBool::new(false));
+        SESSIONS.lock().unwrap().push(entry(5, &flag));
+        for vk in [CTRL, SHIFT, VK_F12] {
+            let event = KBDLLHOOKSTRUCT {
+                vkCode: vk,
+                scanCode: 0,
+                flags: LLKHF_INJECTED,
+                time: 0,
+                dwExtraInfo: 0,
+            };
+            // SAFETY: a valid KBDLLHOOKSTRUCT for the duration of the call.
+            let result =
+                unsafe { keyboard_hook(0, WM_KEYDOWN as WPARAM, ptr::from_ref(&event) as LPARAM) };
+            assert_ne!(result, 1, "an injected key must never be held back");
+        }
+        assert!(!flag.load(Ordering::SeqCst));
+        SESSIONS.lock().unwrap().clear();
+    }
+
+    /// After a deliberate end, a viewer reconnecting by itself is turned away until someone
+    /// there connects by hand; other viewers, and ordinary reconnects after a network
+    /// drop, are not affected.
+    #[test]
+    fn automatic_reconnects_are_refused_after_a_deliberate_end() {
+        use channel::Attempt::*;
+        let _guard = exclusive();
+        ENDED_ON_PURPOSE.lock().unwrap().clear();
+        let (one, two) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        // A network drop: the viewer's old session is retired, not ended on purpose.
+        SESSIONS.lock().unwrap().push(keyed_entry(1, &one, [1; 32]));
+        retire_sessions_of(&[1; 32]);
+        assert!(may_connect(&[1; 32], Automatic));
+        SESSIONS.lock().unwrap().clear();
+        // The emergency hotkey (or Disconnect): automatic reconnects stop.
+        SESSIONS.lock().unwrap().push(keyed_entry(2, &two, [2; 32]));
+        request_disconnect();
+        SESSIONS.lock().unwrap().clear();
+        assert!(!may_connect(&[2; 32], Automatic));
+        assert!(!may_connect(&[2; 32], Automatic), "and keeps stopping them");
+        assert!(
+            may_connect(&[3; 32], Automatic),
+            "other viewers are unaffected"
+        );
+        // Clicking Connect there is let in, and lifts the block.
+        assert!(may_connect(&[2; 32], Manual));
+        assert!(may_connect(&[2; 32], Automatic));
+        ENDED_ON_PURPOSE.lock().unwrap().clear();
+    }
+
+    /// A real session whose viewer stops acknowledging (its network path went dead): the
+    /// host gives up after about STUCK_LIMIT, and the viewer's side is reset straight away
+    /// rather than closed politely behind the stuck data.
+    #[test]
+    fn a_stuck_connection_is_dropped_after_the_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let host = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let watcher = stream.try_clone().unwrap();
+            let (sender, receiver, _) =
+                channel::host_handshake(stream, &Identity::generate(), &[3; 32]).unwrap();
+            (sender, receiver, watcher)
+        });
+        let (viewer_tx, viewer_rx) = channel::viewer_handshake(
+            TcpStream::connect(address).unwrap(),
+            &Identity::generate(),
+            &[3; 32],
+        )
+        .unwrap();
+        let (sender, receiver, watcher) = host.join().unwrap();
+        let over = Arc::new(AtomicBool::new(false));
+        let farewell = Arc::new(AtomicBool::new(false));
+        let (o, f, s) = (over.clone(), farewell.clone(), sender.clone());
+        let started = Instant::now();
+        let session =
+            thread::spawn(move || session_body(&s, receiver, &watcher, &o, &f, 78, &[0; 32]));
+        // The viewer keeps pinging (so the host's silence limit is not what ends it) but
+        // reads nothing, so it acknowledges none of the screen.
+        thread::spawn(move || loop {
+            let ping = ViewerMessage::Input(Input::Ping);
+            if viewer_tx.send(ping.lane(), ping.encode()).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(200));
+        });
+        session.join().unwrap().unwrap();
+        let took = started.elapsed();
+        assert!(took >= STUCK_LIMIT, "{took:?}");
+        assert!(took < STUCK_LIMIT + Duration::from_secs(3), "{took:?}");
+        assert!(
+            !farewell.load(Ordering::SeqCst),
+            "not a deliberate end: no goodbye"
+        );
+        drop(viewer_rx);
     }
 
     /// Too many wrong passwords never change the password; they only make this computer
@@ -1377,34 +1951,6 @@ mod tests {
         assert!(is_locked_out());
         thread::sleep(Duration::from_millis(80));
         assert!(!is_locked_out());
-    }
-
-    /// A hotkey firing right after a key we injected for the viewer is the viewer
-    /// typing Ctrl+O remotely, and must not end the sessions; one firing with no recent
-    /// injection is the person at this computer, and must.
-    #[test]
-    fn hotkey_ignores_remotely_typed_combinations() {
-        let _guard = exclusive();
-        let flag = Arc::new(AtomicBool::new(false));
-        SESSIONS.lock().unwrap().push(entry(30, &flag));
-        // SAFETY: for WM_HOTKEY, monitor_proc only reads LAST_INJECTED_KEY and flips
-        // session flags; it does not touch `window` or `lparam`.
-        unsafe {
-            LAST_INJECTED_KEY.store(GetTickCount64(), Ordering::Relaxed);
-            monitor_proc(ptr::null_mut(), WM_HOTKEY, HOTKEY_ID as usize, 0);
-            assert!(
-                !flag.load(Ordering::SeqCst),
-                "a remotely typed hotkey must be ignored"
-            );
-            LAST_INJECTED_KEY.store(0, Ordering::Relaxed);
-            monitor_proc(ptr::null_mut(), WM_HOTKEY, HOTKEY_ID as usize, 0);
-        }
-        assert!(
-            flag.load(Ordering::SeqCst),
-            "the local person's hotkey must still end every session"
-        );
-        SESSIONS.lock().unwrap().clear();
-        LAST_INJECTED_KEY.store(0, Ordering::Relaxed);
     }
 
     /// Broadcasting never panics when a registered session has no sender (as in these

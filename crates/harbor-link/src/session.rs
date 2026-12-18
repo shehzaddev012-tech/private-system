@@ -51,6 +51,11 @@ pub enum HostMessage {
     /// The file just received was written out completely (`true`) or something went
     /// wrong partway through (`false`); either way the transfer is over.
     FileResult(bool),
+    /// The host is ending this session on purpose (the emergency hotkey, the idle limit,
+    /// or a newer connection from the same viewer taking over), so the viewer must not
+    /// reconnect by itself. A connection that just goes silent never says this, which is
+    /// how the viewer tells a deliberate end from a network failure.
+    Ended,
 }
 
 /// Viewer to host.
@@ -87,6 +92,7 @@ const HOST_CLIPBOARD: u8 = 0x18;
 const MONITORS: u8 = 0x19;
 const FILE_ANSWER: u8 = 0x1A;
 const FILE_RESULT: u8 = 0x1B;
+const ENDED: u8 = 0x1C;
 
 const INPUT: u8 = 0x01;
 const MIC: u8 = 0x02;
@@ -173,6 +179,7 @@ impl HostMessage {
             }
             Self::FileAnswer(yes) => vec![FILE_ANSWER, u8::from(*yes)],
             Self::FileResult(ok) => vec![FILE_RESULT, u8::from(*ok)],
+            Self::Ended => vec![ENDED],
         }
     }
 
@@ -243,6 +250,7 @@ impl HostMessage {
             }
             FILE_ANSWER if body.len() == 1 => Self::FileAnswer(body[0] == 1),
             FILE_RESULT if body.len() == 1 => Self::FileResult(body[0] == 1),
+            ENDED if body.is_empty() => Self::Ended,
             _ => bail!("unknown message from the host"),
         })
     }
@@ -353,6 +361,7 @@ mod tests {
             HostMessage::FileAnswer(false),
             HostMessage::FileResult(true),
             HostMessage::FileResult(false),
+            HostMessage::Ended,
         ] {
             assert_eq!(HostMessage::decode(&message.encode()).unwrap(), message);
         }
